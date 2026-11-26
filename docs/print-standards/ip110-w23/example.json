@@ -1,0 +1,9 @@
+{
+  "customerName": "示例客户甲",
+  "printDate": "2026-01-02",
+  "items": [
+    {"productName": "演算白酒甲", "unit": "瓶", "quantity": 2, "priceCents": 2015},
+    {"productName": "演算果酒乙", "unit": "箱", "quantity": 1, "priceCents": 3672},
+    {"productName": "演算米酒丙", "unit": "瓶", "quantity": 3, "priceCents": 1600}
+  ]
+}

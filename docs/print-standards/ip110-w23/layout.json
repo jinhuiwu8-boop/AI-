@@ -1,0 +1,62 @@
+{
+  "id": "w23-ip110-right-long-edge-20261126",
+  "logicalPageMm": [130, 190],
+  "print": {
+    "platform": "Windows",
+    "queue": "Canon iP110 series XPS (副本 2)",
+    "port": "USB004",
+    "feedEdge": "right long edge",
+    "printedFaceTowardOperator": true,
+    "paperWidthAndFeedDepthMm": [190, 130],
+    "paperOrientation": "portrait",
+    "feedCoordinates": ["paperY", "130 - paperX"],
+    "pdfRotateDegrees": 0,
+    "dpi": 600,
+    "scalePercent": 100,
+    "sides": 1,
+    "pages": 1,
+    "copies": 1,
+    "expectedRasterPx": [4489, 3071],
+    "unprintableLTRBmm": [3.387, 2.963, 3.429, 5.08]
+  },
+  "font": {"file": "msyh.ttc", "index": 0},
+  "header": {
+    "mark": {"text": "试打 · 三行演算样本", "x": 52, "y": 7.5, "align": "left", "pt": 8, "box": [51, 5, 85, 10]},
+    "customerName": {"x": 20, "y": 34.7, "align": "left", "pt": 11, "box": [16, 29.5, 86, 35.6]},
+    "date": {"x": [100.5, 109, 117.3], "y": 34.7, "align": "right", "pt": 9.5,
+      "boxes": [[91, 30, 101.4, 35.6], [104, 30, 109.9, 35.6], [112.2, 30, 118.2, 35.6]]}
+  },
+  "rows": {
+    "productName": {"x": 12, "y": [49, 56.5, 64], "align": "left", "pt": 10,
+      "xBounds": [10.3, 48.6], "yBounds": [[45.55, 52.65], [53.15, 60.05], [60.7, 67.45]]},
+    "unit": {"x": 53, "y": [49, 56.35, 63.65], "align": "center", "pt": 10,
+      "xBounds": [48.6, 58.9], "yBounds": [[44.75, 52.15], [52.15, 59.45], [59.45, 66.75]]},
+    "quantity": {"x": 66.4, "y": [49, 56.35, 63.65], "align": "center", "pt": 10,
+      "xBounds": [58.9, 73.8], "yBounds": [[44.45, 51.85], [51.85, 59.1], [59.1, 66.35]]},
+    "unitPrice": {"x": 80.9, "y": [48.8, 56.1, 63.35], "align": "center", "pt": 10,
+      "xBounds": [73.8, 88], "yBounds": [[44.1, 51.4], [51.4, 58.65], [58.65, 65.85]]}
+  },
+  "subtotal": {
+    "cells": ["万", "仟", "百", "十", "元", "角", "分"],
+    "x": [89.9, 94.55, 99.2, 103.8, 108.45, 113.1, 117.8],
+    "xEdges": [88, 92.6, 97.3, 101.9, 106.5, 111.2, 115.8, 120.6],
+    "y": [48.7, 55.9, 63.15],
+    "yBounds": [[43.8, 49.9], [51.1, 57.1], [58.3, 64.35]],
+    "align": "center",
+    "pt": 9.5
+  },
+  "total": {
+    "y": 85.45,
+    "align": "center",
+    "pt": 11.5,
+    "cells": [
+      {"text": "合", "x": 89.86, "widthPercent": 85, "box": [88, 81.4, 91.72, 86.9]},
+      {"text": "计", "x": 94.61, "widthPercent": 85, "box": [92.6, 81.4, 96.62, 86.8]},
+      {"text": "；", "x": 98.85, "widthPercent": 100, "box": [97.3, 81.4, 98.3, 86.6]},
+      {"digit": 0, "x": 99.2, "widthPercent": 100, "box": [98.3, 81.4, 101.53, 86.6]},
+      {"digit": 1, "x": 103.8, "widthPercent": 100, "box": [101.9, 81.4, 106.43, 86.3]},
+      {"digit": 2, "x": 108.45, "widthPercent": 100, "box": [106.5, 81.4, 111.2, 86.2]}
+    ],
+    "blankBoxes": [[111.2, 81.4, 120.6, 86], [10.3, 82.3, 45.28, 88.4], [0, 154, 130, 163]]
+  }
+}
