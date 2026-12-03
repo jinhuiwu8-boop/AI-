@@ -22,7 +22,7 @@ async function browser(app) {
 test('W2 HTTP normalized intake to device candidate, human sale, PDF preview and protected credential projection', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'billing-w2-http-'));
   let clock = '2026-10-31T08:00:00Z';
-  const app = createApplication({ dataDirectory: dir, now: () => clock });
+  const app = createApplication({ workflow: 'LEGACY_WECOM', dataDirectory: dir, now: () => clock });
   try {
     const c = await browser(app);
     const device = (await c.request('/api/devices', { operationId: 'register', name: '合成测试识别设备', capabilities: ['INFER', 'PRINT'] })).body.data;
@@ -84,7 +84,7 @@ test('W2 HTTP normalized intake to device candidate, human sale, PDF preview and
 
 test('W2 HTTP master edits require versions, aliases retain ambiguity and device revoke is immediate', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'billing-w2-master-http-'));
-  const app = createApplication({ dataDirectory: dir });
+  const app = createApplication({ workflow: 'LEGACY_WECOM', dataDirectory: dir });
   try {
     const c = await browser(app);
     const created = await c.request('/api/customers', { operationId: 'customer-new', name: '同名商店', address: '合成地址甲', aliases: ['好运店'] });

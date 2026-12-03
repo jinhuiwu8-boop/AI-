@@ -94,7 +94,7 @@ test('A07 mobile entry: query flag confers no device authority or fake hardware 
   const bootstrap = await fetch(`${url}/api/bootstrap`);
   const cookie = bootstrap.headers.get('set-cookie').split(';')[0], boot = (await bootstrap.json()).data;
   const before = app.store.read();
-  const reply = await fetch(`${url}/api/edge/inference/claim?mobile-test=1`, { method: 'POST',
+  const reply = await fetch(`${url}/api/edge/print/claim?mobile-test=1`, { method: 'POST',
     headers: { cookie, 'Content-Type': 'application/json', 'X-CSRF-Token': boot.csrfToken, Origin: url }, body: '{}' });
   assert.equal(reply.status, 403);
   assert.equal(app.store.read().edgeDevices.length, 0);

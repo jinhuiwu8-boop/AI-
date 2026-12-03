@@ -9,6 +9,11 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const possibleSubmission = ['SUBMIT_INTENT', 'SPOOLER_ACCEPTED', 'UNCERTAIN'];
 const retryable = ['PAPER_NOT_PRINTED', 'FAILED_BEFORE_SPOOL'];
 const boss = actor => { if (actor?.role !== 'boss' || actor.active !== true) fail('FORBIDDEN', '仅当前授权老板可操作', 403); };
+function testMetadata(order) {
+  if (order.testOnly !== true) return {};
+  if (typeof order.testWorkspaceId !== 'string' || !order.testWorkspaceId || typeof order.sourceCloudInstanceId !== 'string' || !order.sourceCloudInstanceId) fail('INVALID_PRINT_ORDER', '测试订单缺少绑定标记', 409);
+  return { testOnly: true, testWorkspaceId: order.testWorkspaceId, sourceCloudInstanceId: order.sourceCloudInstanceId };
+}
 function text(value, field, maximum = 200) {
   if (typeof value !== 'string' || !value.trim() || value.length > maximum) fail('INVALID_INPUT', `${field}无效`);
   return value.trim();
@@ -18,7 +23,7 @@ function equalHash(raw, digest) {
     && timingSafeEqual(Buffer.from(hash(raw), 'hex'), Buffer.from(digest, 'hex'));
 }
 function publicAttempt(attempt) {
-  const { leaseTokenHash, receiptSignature, ...value } = attempt;
+  const { leaseTokenHash, receiptSignature, reconciledReceiptSignature, ...value } = attempt;
   return clone(value);
 }
 function documentMetadata(value) {
@@ -69,6 +74,7 @@ export function createPrintService({ store, documentStore, now = () => new Date(
     return clone(frozen);
   }
   function materialize(attempt, order) {
+    Object.assign(attempt, testMetadata(order));
     if (attempt.document?.mimeType === 'application/pdf') {
       attempt.document = documentMetadata(attempt.document);
       attempt.documentId = attempt.document.id; attempt.documentSha256 = attempt.document.sha256;
@@ -126,8 +132,15 @@ export function createPrintService({ store, documentStore, now = () => new Date(
   return {
     queue(input, actor) {
       const command = { operationId: text(input?.operationId, 'operationId'), orderId: text(input?.orderId, 'orderId') };
+      if (input?.expectedRevision !== undefined) {
+        if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) fail('INVALID_INPUT', '订单版本无效');
+        command.expectedRevision = input.expectedRevision;
+      }
       return write('PRINT_QUEUE', command, actor, state => {
         const order = inOrder(state, command.orderId);
+        if (command.expectedRevision !== undefined && command.expectedRevision !== order.revision) {
+          fail('ORDER_VERSION_CONFLICT', '订单版本已变化，请从当前订单重新处理打印。', 409);
+        }
         const attempts = state.printAttempts.filter(value => value.orderId === order.id);
         if (attempts.some(value => value.revision !== order.revision && possibleSubmission.includes(value.status))) {
           fail('PRINT_REVIEW_REQUIRED', '旧版本可能已提交打印，请先人工确认出纸，再处理修正版本', 409);
@@ -159,7 +172,7 @@ export function createPrintService({ store, documentStore, now = () => new Date(
         const device = deviceIn(state, credentials), at = time();
         for (const attempt of state.printAttempts) markExpired(attempt, at);
         const pending = state.printAttempts.filter(value => value.status === 'PENDING_DEVICE');
-        const attempt = pending.find(value => value.document?.calibrationStatus === 'VALIDATED'
+        const attempt = pending.find(value => value.testOnly !== true && value.document?.calibrationStatus === 'VALIDATED'
           && state.orders.some(order => order.id === value.orderId && order.type === 'SALE' && order.revision === value.revision)
           && !state.printAttempts.some(other => other.orderId === value.orderId && other.id !== value.id && possibleSubmission.includes(other.status)));
         if (!attempt) return { attempt: null, ...(pending.some(value => value.document?.calibrationStatus === 'UNVALIDATED') ? { reason: 'CALIBRATION_REQUIRED' } : {}) };
@@ -215,6 +228,66 @@ export function createPrintService({ store, documentStore, now = () => new Date(
         return result;
       });
     },
+    reconcileReceipt(input, deviceContext) {
+      const command = {
+        operationId: text(input?.operationId, 'operationId'), attemptId: text(input?.attemptId, 'attemptId'),
+        orderId: text(input?.orderId, 'orderId'), revision: input?.revision,
+        documentSha256: input?.documentSha256, copies: input?.copies, outcome: input?.outcome,
+        ...(input?.queueId === undefined ? {} : { queueId: text(input.queueId, 'queueId') }),
+      };
+      if (command.operationId !== `print-result:${command.attemptId}`) fail('INVALID_RESULT_ID', '回执编号须固定绑定原打印尝试');
+      if (!Number.isSafeInteger(command.revision) || command.revision < 1 || command.copies !== 1
+        || typeof command.documentSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(command.documentSha256)) {
+        fail('INVALID_PRINT_BINDING', '回执冻结版本、摘要或份数无效');
+      }
+      if (!['SPOOLER_ACCEPTED', 'UNCERTAIN', 'FAILED_BEFORE_SPOOL'].includes(command.outcome)
+        || (command.outcome === 'SPOOLER_ACCEPTED' && !command.queueId)
+        || (command.outcome === 'FAILED_BEFORE_SPOOL' && command.queueId)) {
+        fail('INVALID_SUBMISSION', '回执运输结果或队列编号无效');
+      }
+      return store.transact(state => {
+        const device = deviceIn(state, deviceContext), at = time();
+        const attempt = inAttempt(state, command.attemptId);
+        if (input.deviceId !== undefined && input.deviceId !== device.id) fail('DEVICE_FORBIDDEN', '回执设备身份不一致', 403);
+        // Recovery proves the original lease even after expiry; it never creates a new lease.
+        if (attempt.deviceId !== device.id || !equalHash(input.leaseToken, attempt.leaseTokenHash)) {
+          fail('PRINT_LEASE_CONFLICT', '对账回执不属于原打印租约', 409);
+        }
+        if (attempt.orderId !== command.orderId || attempt.revision !== command.revision
+          || attempt.copies !== 1 || attempt.documentSha256 !== command.documentSha256
+          || attempt.document?.sha256 !== command.documentSha256) fail('PRINT_BINDING_CONFLICT', '回执与原冻结单据不一致', 409);
+        if (attempt.document?.calibrationStatus !== 'VALIDATED') fail('CALIBRATION_REQUIRED', '未校准任务不能对账为已提交', 409);
+        const signature = hash(canonical({ type: 'PRINT_RECONCILE', command, deviceId: device.id }));
+        const previous = state.operations[command.operationId];
+        if (previous) {
+          if (previous.signature !== signature) fail('IDEMPOTENCY_CONFLICT', '同回执编号不能改变内容', 409);
+          return clone(previous.result);
+        }
+        const receipt = hash(canonical({ attemptId: command.attemptId, outcome: command.outcome,
+          queueId: command.queueId ?? null, deviceId: device.id }));
+        if ([attempt.receiptSignature, attempt.reconciledReceiptSignature].some(value => value && value !== receipt)) {
+          fail('PRINT_RECEIPT_CONFLICT', '同打印尝试不能被不同回执覆盖', 409);
+        }
+        markExpired(attempt, at);
+        const priorStatus = attempt.status;
+        if (priorStatus === 'SUBMIT_INTENT') {
+          activeLease(attempt, input, deviceContext, at);
+          attempt.status = command.outcome; attempt.submittedAt = at.toISOString();
+          attempt.receiptSignature = receipt;
+        } else if (!['UNCERTAIN', 'PAPER_CONFIRMED', 'PAPER_NOT_PRINTED'].includes(priorStatus)
+          && !attempt.receiptSignature) fail('INVALID_PRINT_STATE', '任务状态不能接收此回执', 409);
+        // A late observation is durable evidence only. It cannot reverse a person's paper decision.
+        if (command.queueId) attempt.queueId = command.queueId;
+        attempt.reconciledReceiptSignature = receipt;
+        attempt.reconciliation = { resultId: command.operationId, outcome: command.outcome,
+          receivedAt: at.toISOString(), statusAtReceipt: priorStatus, late: priorStatus !== 'SUBMIT_INTENT' };
+        const result = { receiptRecorded: true, resultId: command.operationId, attemptId: attempt.id,
+          orderId: attempt.orderId, revision: attempt.revision, documentSha256: command.documentSha256,
+          copies: 1, outcome: command.outcome, ...(command.queueId ? { queueId: command.queueId } : {}), status: attempt.status };
+        state.operations[command.operationId] = { signature, result: clone(result) };
+        return result;
+      });
+    },
     confirmPaper(input, actor) {
       const command = { operationId: text(input?.operationId, 'operationId'), attemptId: text(input?.attemptId, 'attemptId'), printed: input?.printed };
       if (typeof command.printed !== 'boolean') fail('INVALID_PAPER_RESULT', '请明确确认出纸或未出纸');
@@ -245,7 +318,7 @@ export function createPrintService({ store, documentStore, now = () => new Date(
           reprintOf: original.id, rootAttemptId: original.rootAttemptId ?? original.id,
           document: clone(original.document), snapshotSha256: original.snapshotSha256,
           documentId: original.document.id, documentSha256: original.document.sha256,
-          calibrationStatus: original.document.calibrationStatus };
+          calibrationStatus: original.document.calibrationStatus, ...testMetadata(order) };
         state.printAttempts.push(attempt);
         return publicAttempt(attempt);
       });

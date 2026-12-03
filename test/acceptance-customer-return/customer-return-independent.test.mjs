@@ -213,7 +213,7 @@ test('A07 actual UI controller: explicit server unavailability disables and bloc
   assert.ok(start > 0 && end > start);
   const messages = [], mutations = [];
   const reason = '退货数量规则尚未确认，当前可核对预览，暂不能保存。';
-  const c = vm.createContext({ bill: { type: 'RETURN', checked: true, items: [] },
+  const c = vm.createContext({ isLegacyWorkflow: () => false, isTestWorkbench: () => false, bill: { type: 'RETURN', checked: true, items: [] },
     data: { customerHistoryReturn: { canSave: false, unavailableReason: reason } }, busy: false, pending: null,
     h: (tag, attributes, ...children) => ({ tag, attributes, children }),
     icon: () => null, notice: text => ({ tag: 'notice', text }), summary: () => null, estimateBill: () => ({}),

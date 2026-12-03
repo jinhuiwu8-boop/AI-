@@ -1,6 +1,6 @@
 const routes = new Map([
-  ['home', '工作台'], ['orders', '销售订单'], ['create', '图片开单'], ['pending', '待核订单'],
-  ['prices', '客户价格'], ['masters', '客户与商品'], ['printing', '打印任务'], ['mine', '我的'],
+  ['home', '工作台'], ['orders', '销售订单'], ['create', '图片开单'],
+  ['prices', '客户价格'], ['masters', '客户与商品'], ['printing', '打印任务'], ['mine', '我的'], ['diagnostics', '连接自检'],
 ]);
 const frame = document.querySelector('#phone-frame');
 const phoneArea = document.querySelector('#phone-area');
@@ -17,6 +17,32 @@ let currentRoute = 'home';
 let attachedWindow = null;
 let ready = false;
 let observedHash = null;
+let customerOnly = false;
+let sourceTestWorkspace = false;
+const originalModuleLabels = new Map(moduleButtons.map(button => [button.dataset.route, button.lastElementChild?.textContent]));
+const customerRoutes = new Set(['home', 'prices', 'mine']);
+const scopeParagraphs = [...document.querySelectorAll('.test-scope p')];
+const originalScopeText = scopeParagraphs.map(node => node.textContent);
+const moduleNav = document.querySelector('#module-nav');
+
+function updateScope(child) {
+  const previousCustomerOnly = customerOnly, previousSourceTest = sourceTestWorkspace;
+  customerOnly = child.document.body?.dataset.customerScope === 'CUSTOMER_DATA_ONLY';
+  sourceTestWorkspace = child.document.body?.dataset.customerScope === 'REAL_CUSTOMER_SOURCE_TEST';
+  if (previousCustomerOnly !== customerOnly || previousSourceTest !== sourceTestWorkspace) observedHash = null;
+  const labels = { orders: '测试订单', create: '测试图片开单', prices: '测试价与包装', masters: '云客户维护', printing: '测试PDF任务' };
+  for (const button of moduleButtons) { const label = sourceTestWorkspace ? labels[button.dataset.route] ?? originalModuleLabels.get(button.dataset.route) : originalModuleLabels.get(button.dataset.route); if (button.lastElementChild && button.lastElementChild.textContent !== label) button.lastElementChild.textContent = label; }
+  for (const button of moduleButtons) button.hidden = customerOnly && !customerRoutes.has(button.dataset.route);
+  // Detach hidden modules as well: the shell's display:flex rule otherwise
+  // overrides the browser's default [hidden] presentation.
+  const visible = moduleButtons.filter(button => !button.hidden);
+  if (moduleNav.children.length !== visible.length || visible.some((button, index) => moduleNav.children[index] !== button)) moduleNav.replaceChildren(...visible);
+  const descriptions = customerOnly ? [
+    '当前窗口查询和保存独立云客户库。新增和修改持续写入同一云库；未保存的填写请先核对再离开。',
+    '此窗口只开放云客户资料查询、新增和修改。开单、调价、退货和打印请使用原业务窗口；来源价格不等于历史成交价。',
+  ] : sourceTestWorkspace ? ['真实客户与来源价用于本地测试；订单、统计及人工价格/包装仅存本测试空间，云客户维护仍写云库。', '图片/纸质均带测试标识；纸质只准备PDF和任务，不提交真实设备。来源价不是历史成交价，包装与缺价可在手机测试页人工补齐。'] : originalScopeText;
+  scopeParagraphs.forEach((node, index) => { if (node.textContent !== descriptions[index]) node.textContent = descriptions[index]; });
+}
 
 function setStatus(message, error = false) {
   if (status.textContent !== message) status.textContent = message;
@@ -32,7 +58,7 @@ function sameOriginAppWindow() {
 function updateMenu(route) {
   if (!routes.has(route)) return;
   currentRoute = route;
-  currentModule.textContent = routes.get(route);
+  currentModule.textContent = sourceTestWorkspace ? ({ orders: '测试订单', create: '测试图片开单', prices: '测试价与包装', masters: '云客户维护', printing: '测试PDF任务' })[route] ?? routes.get(route) : routes.get(route);
   for (const button of moduleButtons) {
     const active = button.dataset.route === route;
     button.classList.toggle('active', active);
@@ -49,6 +75,7 @@ function syncFromFrame() {
     return;
   }
   try {
+    updateScope(child);
     const hash = child.location.hash;
     const route = hash.slice(1) || 'home';
     ready = true;
@@ -57,7 +84,7 @@ function syncFromFrame() {
       observedHash = hash;
       if (routes.has(route)) updateMenu(route);
     }
-    setStatus(routes.has(route) ? '手机页面已就绪，可直接用鼠标填写和点击；页面内容在手机窗口内滚动。' : '手机内当前地址不在八个测试模块中，请从左侧选择模块。', !routes.has(route));
+    setStatus(routes.has(route) ? '手机页面已就绪，可直接用鼠标填写和点击；页面内容在手机窗口内滚动。' : '手机内当前地址不在已列出的测试模块中，请从左侧选择模块。', !routes.has(route));
   } catch {
     ready = false;
     setStatus('手机窗口当前不可安全访问，已停止切换；没有重载手机页面。', true);
@@ -87,7 +114,7 @@ for (const button of moduleButtons) {
   button.disabled = true;
   button.addEventListener('click', () => {
     const route = button.dataset.route;
-    if (!routes.has(route)) return;
+    if (!routes.has(route) || (customerOnly && !customerRoutes.has(route))) return;
     const child = sameOriginAppWindow();
     if (!ready || !child) { setStatus('手机窗口尚未就绪，请稍候。没有重新载入或清空手机页面。', true); return; }
     try {

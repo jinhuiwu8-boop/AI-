@@ -7,7 +7,8 @@ export function createEmptyState() {
     schemaVersion: 1, customers: [], products: [], prices: {}, priceEvents: [],
     orders: [], salesEvents: [], operations: {}, messages: [], batches: [],
     edgeJobs: [], printAttempts: [], sources: [], notifications: [],
-    edgeDevices: [], correctionSamples: [],
+    edgeDevices: [], correctionSamples: [], wecomCallbacks: [], wecomSyncStreams: [], wecomMessages: [], wecomMediaJobs: [],
+    sourceRegistrations: [], sourcePairingChallenges: [], wecomIntakeDeliveries: [],
   };
 }
 
@@ -31,9 +32,16 @@ export function createStore({ filename = ':memory:', initialState } = {}) {
     if (row.schema_version !== 1) throw new Error('Unsupported local state version');
     const value = JSON.parse(row.body);
     if (value.schemaVersion !== 1) throw new Error('Unsupported state payload version');
-    // Additive W2 collections: keep existing W1 business records byte-for-value.
+    // Additive collections: keep existing business records byte-for-value.
     value.edgeDevices ??= [];
     value.correctionSamples ??= [];
+    value.wecomCallbacks ??= [];
+    value.wecomSyncStreams ??= [];
+    value.wecomMessages ??= [];
+    value.wecomMediaJobs ??= [];
+    value.sourceRegistrations ??= [];
+    value.sourcePairingChallenges ??= [];
+    value.wecomIntakeDeliveries ??= [];
     return value;
   }
   return {

@@ -52,7 +52,7 @@ export function createDocumentStore({ directory, pythonPath = process.env.BILLIN
         throw new DomainError('DOCUMENT_NOT_PERSISTED', '套打PDF生成失败或金额超出纸面，请核对后重试。', 503);
       }
       return persist(rendered.stdout, 'pdf', 'application/pdf', snapshot, {
-        templateId: 'wenbo-130x190-draft1', calibrationStatus: 'UNVALIDATED',
+        templateId: 'wenbo-130x190-draft2', calibrationStatus: 'UNVALIDATED',
         widthMm: 130, heightMm: 190,
       });
     },

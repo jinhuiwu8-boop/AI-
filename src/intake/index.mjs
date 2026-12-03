@@ -5,7 +5,7 @@ const fail = (code, message, status = 400) => { throw new DomainError(code, mess
 const clone = value => structuredClone(value);
 const plain = value => value && typeof value === 'object' && !Array.isArray(value);
 function string(value, field, required = true) {
-  if (typeof value !== 'string' || value.length > 2000 || (required && !value.trim())) fail('INVALID_MESSAGE', `${field}无效`);
+  if (typeof value !== 'string' || value.length > 2000 || !value.isWellFormed() || (required && !value.trim())) fail('INVALID_MESSAGE', `${field}无效`);
   return value.trim();
 }
 function normalize(input) {
@@ -41,8 +41,8 @@ function normalize(input) {
 }
 
 export function createIntakeService({ store, now = () => new Date().toISOString() }) {
-  function time() {
-    const value = new Date(now());
+  function time(eventAt = now()) {
+    const value = new Date(eventAt);
     if (!Number.isFinite(value.getTime())) fail('INVALID_CLOCK', '时间无效');
     return value;
   }
@@ -60,49 +60,58 @@ export function createIntakeService({ store, now = () => new Date().toISOString(
     batch.jobId = job.id;
     return job;
   }
+  function receiveIn(state, input, { eventAt } = {}) {
+    if (typeof eventAt !== 'string' || !Number.isFinite(Date.parse(eventAt))) fail('INVALID_CLOCK', '消息必须有持久事件时间');
+    const message = normalize(input), canonical = JSON.stringify(message), at = time(eventAt);
+    const source = state.sources.find(source => (source.id ?? source.sourceId) === message.sourceId);
+    if (!source || source.active !== true) fail('SOURCE_FORBIDDEN', '转单来源未授权或已停用', 403);
+    const existing = state.messages.find(item => item.sourceId === message.sourceId && item.conversationId === message.conversationId && item.messageId === message.messageId);
+    if (existing) {
+      if (existing.canonical !== canonical) fail('MESSAGE_CONFLICT', '同一消息编号内容不同', 409);
+      return { ...clone(existing.result), duplicate: true };
+    }
+    let batch = state.batches.find(item => item.sourceId === message.sourceId && item.conversationId === message.conversationId && item.status === 'OPEN');
+    if (batch && at.getTime() < Date.parse(batch.lastProductAt ?? batch.createdAt)) fail('EVENT_TIME_CONFLICT', '消息事件时间早于当前批次', 409);
+    if (batch?.deadline && Date.parse(batch.deadline) <= at.getTime()) {
+      seal(state, batch, at.toISOString(), 'SILENCE'); batch = null;
+    }
+    if (message.kind === 'customer') {
+      if (batch) seal(state, batch, at.toISOString(), 'NEW_CUSTOMER');
+      batch = { id: randomUUID(), sourceId: message.sourceId, conversationId: message.conversationId, customerHint: message.customerHint, status: 'OPEN', version: 1, productCount: 0, messageIds: [], deadline: null, createdAt: at.toISOString(), jobId: null };
+      state.batches.push(batch);
+    }
+    const assigned = message.kind !== 'unassigned' && Boolean(batch);
+    if (assigned) {
+      batch.messageIds.push(message.messageId); batch.version += 1;
+      if (message.kind === 'product') {
+        batch.productCount += 1; batch.lastProductAt = at.toISOString(); batch.deadline = new Date(at.getTime() + 60_000).toISOString();
+      }
+    }
+    const result = { messageId: message.messageId, batchId: assigned ? batch.id : null, status: assigned ? 'BATCHED' : 'UNASSIGNED', duplicate: false };
+    state.messages.push({ ...message, canonical, receivedAt: at.toISOString(), result: clone(result) });
+    return result;
+  }
+  function hasDrainBarrier(state, batch) {
+    return (state.wecomIntakeDeliveries ?? []).some(job => job.sourceId === batch.sourceId && job.conversationId === batch.conversationId
+      && ['READY_TEXT', 'WAITING_MEDIA', 'HELD', 'BLOCKED'].includes(job.status)
+      && (!Number.isFinite(Date.parse(job.firstSeenAt)) || Date.parse(job.firstSeenAt) <= Date.parse(batch.deadline)));
+  }
   return {
+    // Internal synchronous kernel: caller owns the current write transaction.
+    receiveIn,
     receive(input) {
-      const message = normalize(input);
-      const canonical = JSON.stringify(message);
-      const at = time();
       return store.transact(state => {
-        const source = state.sources.find(source => (source.id ?? source.sourceId) === message.sourceId);
-        if (!source || source.active !== true) fail('SOURCE_FORBIDDEN', '转单来源未授权或已停用', 403);
-        const existing = state.messages.find(item => item.sourceId === message.sourceId && item.conversationId === message.conversationId && item.messageId === message.messageId);
-        if (existing) {
-          if (existing.canonical !== canonical) fail('MESSAGE_CONFLICT', '同一消息编号内容不同', 409);
-          return { ...clone(existing.result), duplicate: true };
-        }
-        let batch = state.batches.find(item => item.sourceId === message.sourceId && item.conversationId === message.conversationId && item.status === 'OPEN');
-        if (batch?.deadline && Date.parse(batch.deadline) <= at.getTime()) {
-          seal(state, batch, at.toISOString(), 'SILENCE');
-          batch = null;
-        }
-        if (message.kind === 'customer') {
-          if (batch) seal(state, batch, at.toISOString(), 'NEW_CUSTOMER');
-          batch = { id: randomUUID(), sourceId: message.sourceId, conversationId: message.conversationId, customerHint: message.customerHint, status: 'OPEN', version: 1, productCount: 0, messageIds: [], deadline: null, createdAt: at.toISOString(), jobId: null };
-          state.batches.push(batch);
-        }
-        const assigned = message.kind !== 'unassigned' && Boolean(batch);
-        if (assigned) {
-          batch.messageIds.push(message.messageId);
-          batch.version += 1;
-          if (message.kind === 'product') {
-            batch.productCount += 1;
-            batch.lastProductAt = at.toISOString();
-            batch.deadline = new Date(at.getTime() + 60_000).toISOString();
-          }
-        }
-        const result = { messageId: message.messageId, batchId: assigned ? batch.id : null, status: assigned ? 'BATCHED' : 'UNASSIGNED', duplicate: false };
-        state.messages.push({ ...message, canonical, receivedAt: at.toISOString(), result: clone(result) });
-        return result;
+        const normalized = normalize(input);
+        const source = state.sources.find(row => (row.id ?? row.sourceId) === normalized.sourceId);
+        if (source?.provider === 'WECOM_KF') fail('SOURCE_FORBIDDEN', '平台来源须通过可信消息投递', 403);
+        return receiveIn(state, normalized, { eventAt: time().toISOString() });
       });
     },
     sealDue() {
-      const at = time();
       return store.transact(state => {
+        const at = time();
         const sealed = [];
-        for (const batch of state.batches) if (batch.status === 'OPEN' && batch.deadline && Date.parse(batch.deadline) <= at.getTime()) {
+        for (const batch of state.batches) if (batch.status === 'OPEN' && batch.deadline && Date.parse(batch.deadline) <= at.getTime() && !hasDrainBarrier(state, batch)) {
           const job = seal(state, batch, at.toISOString(), 'SILENCE');
           sealed.push({ batchId: batch.id, jobId: job?.id ?? null });
         }

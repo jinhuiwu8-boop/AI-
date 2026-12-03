@@ -9,7 +9,7 @@ import { createApplication } from '../../src/server.mjs';
 async function setup(t) {
   const directory = mkdtempSync(join(tmpdir(), 'a07-w2-http-'));
   let clock = Date.parse('2026-10-31T08:00:00Z');
-  const app = createApplication({ dataDirectory: directory, now: () => new Date(clock).toISOString() });
+  const app = createApplication({ workflow: 'LEGACY_WECOM', dataDirectory: directory, now: () => new Date(clock).toISOString() });
   const url = await app.start();
   t.after(async () => {
     await app.close();

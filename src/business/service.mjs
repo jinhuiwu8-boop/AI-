@@ -2,6 +2,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { DomainError } from '../shared/errors.mjs';
 import { queryOrdersIn, periodStatsIn } from './masters.mjs';
 import { quoteReturnPriceIn } from './return-prices.mjs';
+import { prepareAppRecognitionReviewIn, validateAppRecognitionTargetsIn, consumeAppRecognitionReviewIn, rejectAppRecognitionField } from './app-recognition-review.mjs';
 
 const clone = value => structuredClone(value);
 const fail = (code, message, status = 400) => { throw new DomainError(code, message, status); };
@@ -18,9 +19,15 @@ const integer = (value, label, min = 0) => {
 const safe = value => { if (value > BigInt(Number.MAX_SAFE_INTEGER) || value < BigInt(Number.MIN_SAFE_INTEGER)) fail('AMOUNT_OVERFLOW', '金额超出范围'); return Number(value); };
 const roundDime = cents => safe((BigInt(cents) + 5n) / 10n * 10n);
 
-export function createBusinessService({ store, documentStore, now = () => new Date().toISOString(), validateCustomerReturnQuantity = null }) {
+export function createBusinessService({ store, documentStore, now = () => new Date().toISOString(), validateCustomerReturnQuantity = null, workspacePolicy = null }) {
+  if (workspacePolicy !== null && ['freezePackaging', 'lineMetadata', 'orderMetadata'].some(key => typeof workspacePolicy?.[key] !== 'function')) fail('INVALID_WORKSPACE_POLICY', '可信工作区策略无效', 503);
+  const workspaceMetadata = state => {
+    if (workspacePolicy) return workspacePolicy.orderMetadata(state);
+    return state.uiScope === 'FIRST_DEVICE_TEST' ? { testOnly: true } : {};
+  };
   const boss = actor => { if (actor?.role !== 'boss' || actor.active !== true) fail('FORBIDDEN', '仅当前授权老板可操作', 403); };
   function master(state, customerId, skuId, unit) {
+    workspaceMetadata(state);
     const customer = state.customers.find(c => c.id === customerId);
     const product = state.products.find(p => p.id === skuId);
     if (!customer || !product || !product.units.includes(unit)) fail('INVALID_MASTER', '客户、商品或计价单位无效');
@@ -31,28 +38,31 @@ export function createBusinessService({ store, documentStore, now = () => new Da
     const { customerId, skuId, unit } = input;
     const { product } = master(state, customerId, skuId, unit);
     const entry = state.prices[keyFor(customerId, skuId, unit)];
-    if (entry) return { customerId, skuId, unit, priceCents: entry.priceCents, version: String(entry.version), source: entry.source ?? 'MANUAL', canRestore: entry.restorePriceCents != null, restorePriceCents: entry.restorePriceCents ?? null };
+    if (entry) return { customerId, skuId, unit, priceCents: entry.priceCents, version: String(entry.version), source: entry.source ?? 'MANUAL', canRestore: entry.restorePriceCents != null, restorePriceCents: entry.restorePriceCents ?? null, ...(entry.sourceReference ? { sourceReference: clone(entry.sourceReference) } : {}) };
     const box = unit === '瓶' && state.prices[keyFor(customerId, skuId, '箱')];
     if (box) {
       integer(product.bottlesPerCase, '包装瓶数', 1);
       const divisor = BigInt(product.bottlesPerCase) * 10n;
       const priceCents = safe((BigInt(box.priceCents) + divisor / 2n) / divisor * 10n);
-      return { customerId, skuId, unit, priceCents, version: `derived:${box.version}:${product.bottlesPerCase}`, source: 'CASE_DERIVED', canRestore: false, restorePriceCents: null };
+      return { customerId, skuId, unit, priceCents, version: `derived:${box.version}:${product.bottlesPerCase}`, source: 'CASE_DERIVED', canRestore: false, restorePriceCents: null, ...(box.sourceReference ? { sourceReference: clone(box.sourceReference) } : {}) };
     }
     return { customerId, skuId, unit, priceCents: null, version: 'missing', source: 'MISSING', canRestore: false, restorePriceCents: null };
   }
   function putPrice(state, input, source, restore = false) {
     const current = quoteIn(state, input);
-    const event = { id: randomUUID(), customerId: input.customerId, skuId: input.skuId, unit: input.unit, priceCents: input.priceCents, previousPriceCents: current.priceCents, source, createdAt: now() };
+    const reference = current.sourceReference ? { sourceReference: clone(current.sourceReference) } : {};
+    const event = { id: randomUUID(), customerId: input.customerId, skuId: input.skuId, unit: input.unit, priceCents: input.priceCents, previousPriceCents: current.priceCents, source, createdAt: now(), ...reference, ...workspaceMetadata(state) };
     state.priceEvents.push(event);
-    state.prices[keyFor(input.customerId, input.skuId, input.unit)] = { priceCents: input.priceCents, version: event.id, source, restorePriceCents: restore ? null : current.priceCents };
+    state.prices[keyFor(input.customerId, input.skuId, input.unit)] = { ...(workspacePolicy ? { customerId: input.customerId, skuId: input.skuId, unit: input.unit } : {}), priceCents: input.priceCents, version: event.id, source, restorePriceCents: restore ? null : current.priceCents, ...reference };
     return quoteIn(state, input);
   }
   function write(type, input, actor, execute) {
     boss(actor);
+    if (type !== 'CREATE_SALE') rejectAppRecognitionField(input);
     if (!input || typeof input.operationId !== 'string' || !input.operationId.trim()) fail('OPERATION_REQUIRED', '缺少操作ID');
     const signature = hash({ type, input, actorId: actor.id ?? 'boss' });
     return store.transact(state => {
+      workspaceMetadata(state);
       const old = state.operations[input.operationId];
       if (old) {
         if (old.signature !== signature) fail('IDEMPOTENCY_CONFLICT', '同操作ID不能改变内容或操作人', 409);
@@ -77,9 +87,11 @@ export function createBusinessService({ store, documentStore, now = () => new Da
       const lineId = item.lineId ?? previous?.[input.items.indexOf(item)]?.lineId ?? randomUUID();
       if (ids.has(lineId)) fail('DUPLICATE_LINE', '明细行重复'); ids.add(lineId);
       const prior = previous?.find(row => row.lineId === lineId && row.skuId === item.skuId);
-      const packaging = prior ? Object.fromEntries(['bottlesPerCase', 'productVersion'].filter(key => prior[key] != null).map(key => [key, prior[key]]))
-        : { bottlesPerCase: integer(product.bottlesPerCase, '包装瓶数', 1), productVersion: String(product.version ?? 1) };
-      return { lineId, skuId: item.skuId, productName: product.name, unit: item.unit, quantity: item.quantity, priceCents: item.priceCents, lineAmountCents: safe(BigInt(item.quantity) * BigInt(item.priceCents)), manualPrice: item.manualPrice === true, zeroConfirmed: item.zeroConfirmed === true, ...packaging };
+      const packaging = workspacePolicy ? workspacePolicy.freezePackaging({ state, product, unit: item.unit, prior })
+        : prior ? Object.fromEntries(['bottlesPerCase', 'productVersion'].filter(key => prior[key] != null).map(key => [key, prior[key]]))
+          : { bottlesPerCase: integer(product.bottlesPerCase, '包装瓶数', 1), productVersion: String(product.version ?? 1) };
+      const metadata = workspacePolicy ? workspacePolicy.lineMetadata({ state, product, item, quote: q, prior }) : {};
+      return { lineId, skuId: item.skuId, productName: product.name, unit: item.unit, quantity: item.quantity, priceCents: item.priceCents, lineAmountCents: safe(BigInt(item.quantity) * BigInt(item.priceCents)), manualPrice: item.manualPrice === true, zeroConfirmed: item.zeroConfirmed === true, ...packaging, ...metadata };
     });
   }
   function totals(items, creditCents = 0, waiverCents = 0) {
@@ -102,7 +114,7 @@ export function createBusinessService({ store, documentStore, now = () => new Da
     } catch (error) { if (error instanceof DomainError) throw error; fail('DOCUMENT_FAILED', '正式图片保存失败', 503); }
   }
   function event(state, type, order, amountCents = order.totals.goodsCents, receivableCents = order.totals.receivableCents) {
-    state.salesEvents.push({ id: randomUUID(), type, orderId: order.id, revision: order.revision, customerId: order.customerId, amountCents, receivableCents, createdAt: now() });
+    state.salesEvents.push({ id: randomUUID(), type, orderId: order.id, revision: order.revision, customerId: order.customerId, amountCents, receivableCents, createdAt: now(), ...workspaceMetadata(state) });
   }
   const returned = (state, orderId, lineId) => state.orders.filter(o => o.type === 'RETURN' && o.sourceOrderId === orderId).flatMap(o => o.items).filter(row => row.sourceLineId === lineId).reduce((sum, row) => sum + row.quantity, 0);
   function orderIn(state, id) { const order = state.orders.find(o => o.id === id); if (!order) fail('NOT_FOUND', '订单不存在', 404); return order; }
@@ -156,7 +168,7 @@ export function createBusinessService({ store, documentStore, now = () => new Da
     if (result && typeof result.then === 'function') fail('INVALID_RETURN_POLICY', '退货数量校验必须同步完成', 500);
     const order = { id: randomUUID(), type: 'RETURN', returnBasis: 'CUSTOMER_HISTORY', customerId: customer.id,
       customerName: customer.name, customerAddress: customer.address ?? '', mode: 'ELECTRONIC', revision: 1,
-      createdAt: now(), items, totals: totals(items), note: note(input), document: null, revisions: [] };
+      createdAt: now(), items, totals: totals(items), note: note(input), document: null, revisions: [], ...workspaceMetadata(state) };
     order.document = document(order); order.revisions.push(snapshot(order)); state.orders.push(order); event(state, 'RETURN', order);
     return order;
   }
@@ -177,6 +189,7 @@ export function createBusinessService({ store, documentStore, now = () => new Da
     }); },
     createSale(input, actor) { return write('CREATE_SALE', input, actor, state => {
       if (input.checked !== true || !['ELECTRONIC', 'PAPER'].includes(input.mode)) fail('NOT_CHECKED', '请核对并选择开单方式');
+      const appReview = prepareAppRecognitionReviewIn(state, input, actor, workspacePolicy ? workspaceMetadata(state) : null);
       const job = reviewJob(state, input);
       const customer = state.customers.find(c => c.id === input.customerId);
       if (!customer) fail('INVALID_MASTER', '客户不存在');
@@ -187,8 +200,10 @@ export function createBusinessService({ store, documentStore, now = () => new Da
         if (updates.has(key) && updates.get(key) !== row.priceCents) fail('CONFLICTING_MANUAL_PRICE', '同商品单位的人工价不一致，请核对');
         updates.set(key, row.priceCents);
       }
-      const order = { id: randomUUID(), type: 'SALE', customerId: customer.id, customerName: customer.name, customerAddress: customer.address ?? '', mode: input.mode, createdAt: now(), revision: 1, items, totals: totals(items, input.creditCents, input.waiverCents), note: note(input), document: null, revisions: [] };
+      const order = { id: randomUUID(), type: 'SALE', customerId: customer.id, customerName: customer.name, customerAddress: customer.address ?? '', mode: input.mode, createdAt: now(), revision: 1, items, totals: totals(items, input.creditCents, input.waiverCents), note: note(input), document: null, revisions: [], ...workspaceMetadata(state) };
+      validateAppRecognitionTargetsIn(appReview, order);
       if (job) { order.sourceJobId = job.id; order.candidateVersion = job.candidateVersion; }
+      if (appReview) order.appRecognition = { id: appReview.result.id, version: appReview.result.version };
       if (order.mode === 'ELECTRONIC') order.document = document(order);
       const writtenPrices = new Set();
       for (const row of items) if (row.manualPrice && row.priceCents > 0) {
@@ -197,7 +212,8 @@ export function createBusinessService({ store, documentStore, now = () => new Da
       }
       order.revisions.push(snapshot(order)); state.orders.push(order); event(state, 'SALE', order);
       consumeReview(state, job, order);
-      if (order.mode === 'PAPER') state.printAttempts.push({ id: randomUUID(), orderId: order.id, revision: 1, status: 'PENDING_DEVICE', copies: 1, createdAt: now() });
+      consumeAppRecognitionReviewIn(state, appReview, order, { now });
+      if (order.mode === 'PAPER') state.printAttempts.push({ id: randomUUID(), orderId: order.id, revision: 1, status: 'PENDING_DEVICE', copies: 1, createdAt: now(), ...workspaceMetadata(state) });
       return order;
     }); },
     correctSale(orderId, input, actor) { return write('CORRECT_SALE', { ...input, orderId }, actor, state => {
@@ -230,7 +246,7 @@ export function createBusinessService({ store, documentStore, now = () => new Da
         if (prices.has(key) && prices.get(key) !== row.priceCents) fail('CONFLICTING_MANUAL_PRICE', '同商品单位的更正价格不一致');
         prices.set(key, row.priceCents);
       }
-      const next = { ...old, customerId: customer.id, customerName: customer.name, customerAddress: customer.address ?? '', revision: old.revision + 1, items, totals: totals(items, input.creditCents, input.waiverCents), note: note(input), correctedAt: now(), document: null, revisions: clone(old.revisions) };
+      const next = { ...old, customerId: customer.id, customerName: customer.name, customerAddress: customer.address ?? '', revision: old.revision + 1, items, totals: totals(items, input.creditCents, input.waiverCents), note: note(input), correctedAt: now(), document: null, revisions: clone(old.revisions), ...workspaceMetadata(state) };
       if (next.mode === 'ELECTRONIC') next.document = document(snapshot(next));
       const writtenPrices = new Set();
       for (const row of priceUpdates) {
@@ -260,7 +276,7 @@ export function createBusinessService({ store, documentStore, now = () => new Da
         if (BigInt(row.quantity) + BigInt(returned(state, source.id, original.lineId)) > BigInt(original.quantity)) fail('RETURN_OVER_LIMIT', '累计退货超过原销售数量', 409);
         return { ...original, lineId: randomUUID(), sourceLineId: original.lineId, sourceRevision: source.revision, quantity: row.quantity, lineAmountCents: safe(BigInt(row.quantity) * BigInt(original.priceCents)) };
       });
-      const order = { id: randomUUID(), type: 'RETURN', sourceOrderId: source.id, sourceRevision: source.revision, customerId: source.customerId, customerName: source.customerName, mode: 'ELECTRONIC', revision: 1, createdAt: now(), items, totals: totals(items), note: note(input), document: null, revisions: [] };
+      const order = { id: randomUUID(), type: 'RETURN', sourceOrderId: source.id, sourceRevision: source.revision, customerId: source.customerId, customerName: source.customerName, mode: 'ELECTRONIC', revision: 1, createdAt: now(), items, totals: totals(items), note: note(input), document: null, revisions: [], ...workspaceMetadata(state) };
       order.document = document(order); order.revisions.push(snapshot(order)); state.orders.push(order); event(state, 'RETURN', order); return order;
     }); },
     listOrders() { return clone(store.read().orders); },
