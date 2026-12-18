@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { DomainError } from '../shared/errors.mjs';
+import { validRecognitionModel } from '../app-recognition/candidates.mjs';
 
 const SCOPE = 'REAL_CUSTOMER_SOURCE_TEST';
 const copy = value => structuredClone(value);
@@ -48,8 +49,7 @@ function resultValid(result, binding) {
     || !Array.isArray(result.customerCandidates) || result.customerCandidates.length > 100
     || !result.customerCandidates.every(row => keys(row, ['id', 'name']) && text(row.name, 300)
       && binding.catalog.customers.some(customer => customer.id === row.id))
-    || !keys(result.model, ['device', 'text', 'asr']) || result.model.device !== 'JETSON' || !text(result.model.text, 500)
-    || (result.inputType === 'VOICE' && !text(result.model.asr, 500))
+    || !validRecognitionModel(result.model, result.inputType)
     || (result.model.asr !== undefined && !text(result.model.asr, 500))
     || !Array.isArray(result.items) || !result.items.length || result.items.length > 100) return false;
   if (!result.items.every(row => {
@@ -66,7 +66,7 @@ function resultValid(result, binding) {
 
 /** Read/validate only. The caller supplies the current write transaction's state
  * and metadata from its trusted workspacePolicy, never request-body flags. */
-export function prepareAppRecognitionReviewIn(state, input, actor, workspaceMetadata) {
+export function prepareAppRecognitionReviewIn(state, input, actor, workspaceMetadata, integratedTrial) {
   if (!Object.hasOwn(input, 'appRecognition')) return null;
   const reference = input.appRecognition;
   if (!keys(reference, ['id', 'version']) || !text(reference.id, 200) || !text(reference.version, 200)) {
@@ -75,10 +75,11 @@ export function prepareAppRecognitionReviewIn(state, input, actor, workspaceMeta
   if (Object.hasOwn(input, 'sourceJobId') || Object.hasOwn(input, 'candidateVersion')) {
     fail('APP_RECOGNITION_SOURCE_FORBIDDEN', 'APP识别不能同时关联历史转发任务。');
   }
-  const scope = state.testWorkbench;
+  const scope = state.uiScope === 'FIRST_DEVICE_TEST' ? integratedTrial
+    : state.uiScope === SCOPE && state.testWorkbench?.scope === SCOPE ? state.testWorkbench : null;
   if (!workspaceMetadata || workspaceMetadata.testOnly !== true || !text(workspaceMetadata.testWorkspaceId, 100)
-    || !text(workspaceMetadata.sourceCloudInstanceId, 100) || state.uiScope !== SCOPE || scope?.scope !== SCOPE
-    || scope.workspaceId !== workspaceMetadata.testWorkspaceId || scope.cloudInstanceId !== workspaceMetadata.sourceCloudInstanceId) {
+    || !text(workspaceMetadata.sourceCloudInstanceId, 100) || scope?.workspaceId !== workspaceMetadata.testWorkspaceId
+    || scope.cloudInstanceId !== workspaceMetadata.sourceCloudInstanceId) {
     fail('APP_RECOGNITION_SCOPE_MISMATCH', '此识别关联不属于已启用的测试工作区。');
   }
   if (actor?.role !== 'boss' || actor.active !== true || !text(actor.id, 200)) {

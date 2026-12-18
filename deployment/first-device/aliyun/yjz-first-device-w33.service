@@ -1,0 +1,28 @@
+[Unit]
+Description=YJZ W33 isolated first-device test
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=yjz-first-device-w33
+StateDirectoryMode=0700
+WorkingDirectory=/opt/in-store-billing/first-device-w33/release
+LoadCredential=app-access.json:/etc/in-store-billing/first-device-w33/app-access.json
+Environment=BILLING_PYTHON=/opt/in-store-billing/first-device-w33/python/bin/python3
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/in-store-billing/first-device-w33/runtime/bin/node /opt/in-store-billing/first-device-w33/release/deployment/first-device/aliyun/launch.mjs
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

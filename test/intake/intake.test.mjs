@@ -131,3 +131,51 @@ test('两个SQLite连接交错领取封批与重复消息保持单任务', () =>
     assert.equal(second.listJobs()[0].id, first.service.listJobs()[0].id);
   } finally { first.store.close(); secondStore.close(); rmSync(directory, { recursive: true, force: true }); }
 });
+
+test('receiveIn joins the caller transaction, preserves persisted event time and rolls back atomically', () => {
+  const { store, service, advance } = setup();
+  try {
+    advance(300000);
+    store.transact(state => service.receiveIn(state, msg('header', 'customer'), { eventAt: '2026-10-31T00:00:00Z' }));
+    store.transact(state => service.receiveIn(state, msg('product'), { eventAt: '2026-10-31T00:00:02Z' }));
+    assert.equal(store.read().batches[0].deadline, '2026-10-31T00:01:02.000Z');
+    const before = JSON.stringify(store.read());
+    assert.throws(() => store.transact(state => { service.receiveIn(state, msg('rolled-back'), { eventAt: '2026-10-31T00:00:03Z' }); throw Error('synthetic rollback'); }));
+    assert.equal(JSON.stringify(store.read()), before);
+    assert.throws(() => store.transact(state => service.receiveIn(state, msg('backdated'), { eventAt: '2026-10-31T00:00:01Z' })), error => error.code === 'EVENT_TIME_CONFLICT');
+    assert.throws(() => store.transact(state => service.receiveIn(state, msg('missing-time'))), error => error.code === 'INVALID_CLOCK');
+  } finally { store.close(); }
+});
+
+test('public receive rejects managed platform sources and still supports legacy local sources', () => {
+  const { store, service } = setup();
+  try {
+    store.transact(state => { state.sources.push({ id: 'managed', provider: 'WECOM_KF', active: true }); });
+    assert.throws(() => service.receive(msg('forged', 'customer', { sourceId: 'managed' })), error => error.code === 'SOURCE_FORBIDDEN');
+    assert.equal(service.receive(msg('legacy', 'customer')).status, 'BATCHED');
+  } finally { store.close(); }
+});
+
+test('drain barriers use both source and conversation plus the batch deadline', () => {
+  const { store, service, advance } = setup();
+  try {
+    service.receive(msg('header', 'customer')); service.receive(msg('product')); advance(60000);
+    const barrier = { sourceId: 'a', conversationId: 'c', status: 'WAITING_MEDIA', firstSeenAt: '2026-10-31T00:00:59Z' };
+    store.transact(state => { state.wecomIntakeDeliveries = [{ ...barrier, sourceId: 'b' }, { ...barrier, conversationId: 'other' }, { ...barrier, firstSeenAt: '2026-10-31T00:01:01Z' }, barrier]; });
+    assert.equal(service.sealDue().sealedCount, 0);
+    store.transact(state => { state.wecomIntakeDeliveries.at(-1).status = 'BLOCKED'; });
+    assert.equal(service.sealDue().sealedCount, 0);
+    store.transact(state => { state.wecomIntakeDeliveries.at(-1).status = 'AUTHORIZATION_CHANGED'; });
+    assert.equal(service.sealDue().sealedCount, 1);
+  } finally { store.close(); }
+});
+
+test('ordinary receive and sealDue read the clock after entering the write transaction', () => {
+  const { store } = setup(); let clock = Date.parse('2026-10-31T00:00:00Z');
+  const delayed = { read: store.read, transact(fn) { clock += 1000; return store.transact(fn); } };
+  const service = createIntakeService({ store: delayed, now: () => new Date(clock).toISOString() });
+  try {
+    service.receive(msg('header', 'customer')); assert.equal(store.read().messages[0].receivedAt, '2026-10-31T00:00:01.000Z');
+    service.receive(msg('product')); clock += 59000; assert.equal(service.sealDue().sealedCount, 1);
+  } finally { store.close(); }
+});

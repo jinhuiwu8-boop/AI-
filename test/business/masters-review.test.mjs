@@ -85,6 +85,48 @@ test('master validation rejects invalid packaging and missing address without pa
   assert.deepEqual(f.store.read(), before); f.store.close();
 });
 
+test('scoped product aliases normalize and deduplicate while legacy saves preserve the saved value', t => {
+  const f = fixture();
+  t.after(() => f.store.close());
+  const product = { id: 'S1', name: '合成饮品', units: ['箱', '瓶'], bottlesPerCase: 24 };
+  const legacy = f.masters.saveProduct({ ...product, operationId: op(), expectedVersion: '1' }, boss);
+  assert.equal(Object.hasOwn(legacy, 'recognitionAliases'), false);
+  const input = { ...product, operationId: op(), expectedVersion: legacy.version, recognitionAliases: [
+    { name: '  甜水  ', customerId: null }, { name: '甜水', customerId: null }, { name: '甜水', customerId: 'C1' },
+  ] };
+  const saved = f.masters.saveProduct(input, boss);
+  assert.deepEqual(saved.recognitionAliases, [{ name: '甜水', customerId: null }, { name: '甜水', customerId: 'C1' }]);
+  assert.deepEqual(f.masters.saveProduct(input, boss), saved);
+  assert.throws(() => f.masters.saveProduct({ ...input, recognitionAliases: [] }, boss), { code: 'IDEMPOTENCY_CONFLICT' });
+  assert.throws(() => f.masters.saveProduct({ ...input, operationId: op() }, boss), { code: 'MASTER_VERSION_CONFLICT' });
+  f.store.transact(state => { state.products[0].active = false; });
+  const renamed = f.masters.saveProduct({ ...product, name: '合成新名称', operationId: op(), expectedVersion: saved.version }, boss);
+  assert.deepEqual(renamed.recognitionAliases, saved.recognitionAliases);
+  const cleared = f.masters.saveProduct({ ...product, operationId: op(), expectedVersion: renamed.version, recognitionAliases: [] }, boss);
+  assert.deepEqual(cleared.recognitionAliases, []);
+  assert.equal(cleared.active, false);
+});
+
+test('product aliases reject unknown customers, malformed entries and unauthorized changes atomically', t => {
+  const f = fixture();
+  t.after(() => f.store.close());
+  const product = { id: 'S1', expectedVersion: '1', name: '合成饮品', units: ['箱', '瓶'], bottlesPerCase: 24 };
+  const known = [{ name: '甜水', customerId: 'C1' }];
+  const before = f.store.read();
+  for (const recognitionAliases of [
+    undefined, null, '甜水', [null], [{ name: '甜水' }], [{ name: '甜水', customerId: 'C1', priceCents: 1 }],
+    [{ name: '甜水', customerId: '其他域' }], [{ name: '甜水', customerId: '' }], [{ name: '甜水', customerId: 1 }],
+    [{ name: '   ', customerId: null }], [{ name: '饮'.repeat(201), customerId: null }],
+    Array.from({ length: 101 }, () => known[0]),
+  ]) {
+    assert.throws(() => f.masters.saveProduct({ ...product, operationId: op(), recognitionAliases }, boss), { code: 'INVALID_MASTER' });
+  }
+  for (const actor of [null, { ...boss, active: false }, { ...boss, role: 'source' }]) {
+    assert.throws(() => f.masters.saveProduct({ ...product, operationId: op(), recognitionAliases: known }, actor), { code: 'FORBIDDEN' });
+  }
+  assert.deepEqual(f.store.read(), before);
+});
+
 test('packaging and customer master updates affect future quotes but not frozen order snapshots', () => {
   const f = fixture(); const quote = f.service.quote({ customerId: 'C1', skuId: 'S1', unit: '瓶' });
   const order = f.service.createSale(f.command({ items: [f.line({ unit: '瓶', priceCents: quote.priceCents, priceVersion: quote.version })] }), boss);

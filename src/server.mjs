@@ -1,3 +1,4 @@
+import { createOffsetOnce } from './printing/offset-once.mjs';
 import http from 'node:http';
 import { callbackQuery, callbackBody } from './wecom/http.mjs';
 import { readWeComCallbackConfiguration } from './wecom/config.mjs';
@@ -20,12 +21,13 @@ import { createWeComIntakeDeliveryService } from './intake/delivery.mjs';
 import { createWeComIntakeStatusService } from './intake/status.mjs';
 import { createDocumentStore } from './documents/store.mjs';
 import { createEdgeService } from './edge-cloud/index.mjs';
+import { createCloudDispatch } from './printing/cloud-dispatch.mjs';
 import { createPrintService } from './printing/index.mjs';
 import { createDiagnosticService } from './diagnostics/index.mjs';
 import { createWeComProtocol } from './wecom/protocol.mjs';
 import { createWeComCallbackService } from './wecom/inbox.mjs';
 import { createSourcePairingService } from './sources/pairing.mjs';
-import { createCommandRecognitionProvider } from './app-recognition/provider.mjs';
+import { createRecognitionProvider } from './app-recognition/provider.mjs';
 import { createAppRecognitionService } from './app-recognition/service.mjs';
 import { APP_COOKIE, openFirstDeviceAccess } from './app-auth/first-device.mjs';
 
@@ -64,21 +66,57 @@ function body(req) {
   });
 }
 
-export function createApplication({ dataDirectory = join(projectRoot, 'data', 'local'), pythonPath, now = () => new Date().toISOString(), wecomCallback, sourcePairingScope, workflow = 'APP_DIRECT', initialDataMode = 'DEMO', customerCloud, testWorkbench, appRecognition, appAccess } = {}) {
+export function createApplication({ dataDirectory = join(projectRoot, 'data', 'local'), pythonPath, now = () => new Date().toISOString(), wecomCallback, sourcePairingScope, workflow = 'APP_DIRECT', initialDataMode = 'DEMO', customerCloud, testWorkbench, appRecognition, appAccess, orderRulesTrial = false, cloudPrint } = {}) {
   if (!['APP_DIRECT', 'LEGACY_WECOM'].includes(workflow)) throw new DomainError('INVALID_WORKFLOW', '开单流程配置无效', 503);
   const appDirect = workflow === 'APP_DIRECT';
-  if (appAccess !== undefined && (appAccess?.profile !== 'FIRST_DEVICE_TEST' || !appDirect || initialDataMode !== 'DEMO' || customerCloud)) {
+  const paperPreview = appAccess?.profile === 'FIRST_DEVICE_PAPER_PREVIEW';
+  if (appAccess !== undefined && ((!paperPreview && appAccess?.profile !== 'FIRST_DEVICE_TEST') || !appDirect ||
+      initialDataMode !== 'DEMO' || customerCloud || (paperPreview && appAccess.serviceOrigin !== 'https://w37-paper-preview.invalid'))) {
     throw new DomainError('APP_ACCESS_SCOPE_INVALID', '首台授权目前仅支持独立合成联调库', 503);
   }
+  // The existing launcher names the electronic pilot "recognitionOnly".
+  // Keep the W45 workspace ID so receipts and authorized sessions survive
+  // upgrades. It never confers the integrated trial's paper/return privileges.
+  const pilotOrigin = 'https://w33-test.jingfeiyunjiuzhang.cn';
+  const electronicPilot = appAccess?.recognitionOnly === true;
+  if (appAccess?.recognitionOnly !== undefined && (!electronicPilot || appAccess.integratedTrial !== undefined ||
+      appAccess.serviceOrigin !== pilotOrigin || paperPreview || testWorkbench || !appRecognition)) {
+    throw new DomainError('APP_ACCESS_SCOPE_INVALID', '电子识别试点仅支持原首台授权的合成测试空间', 503);
+  }
+  const requestsIntegratedTrial = appAccess?.integratedTrial === true;
+  if (requestsIntegratedTrial && appAccess.serviceOrigin === pilotOrigin && orderRulesTrial) {
+    throw new DomainError('ORDER_RULES_TRIAL_SCOPE_INVALID', '现有电子试点不启用整元试算。', 503);
+  }
+  if (appAccess?.integratedTrial !== undefined && (!requestsIntegratedTrial || paperPreview ||
+      appAccess.serviceOrigin !== 'https://w39-integrated-trial.invalid')) {
+    throw new DomainError('APP_ACCESS_SCOPE_INVALID', '整版联调只允许已知合成试点地址', 503);
+  }
+  const integratedTrial = requestsIntegratedTrial ? Object.freeze({
+    workspaceId: 'first-device-' + createHash('sha256').update(appAccess.serviceOrigin).digest('hex').slice(0, 20),
+    cloudInstanceId: 'synthetic-first-device',
+  }) : undefined;
+  const recognitionScope = electronicPilot ? Object.freeze({
+    workspaceId: 'first-device-' + createHash('sha256').update('recognition-only/' + pilotOrigin).digest('hex').slice(0, 20),
+    cloudInstanceId: 'synthetic-first-device',
+  }) : integratedTrial;
+  const testPaper = paperPreview || Boolean(integratedTrial);
   if (!['DEMO', 'EMPTY'].includes(initialDataMode) || (customerCloud && (initialDataMode !== 'EMPTY' || !appDirect))) {
     throw new DomainError('CUSTOMER_CLOUD_CONFIG_INVALID', '客户云窗口必须使用独立空数据模式', 503);
   }
   const cloudCustomers = customerCloud ? createCustomerCloudClient(customerCloud) : null;
   if (testWorkbench && (!cloudCustomers || initialDataMode !== 'EMPTY' || typeof testWorkbench.workspaceId !== 'string' || !/^[A-Za-z0-9._-]{8,100}$/.test(testWorkbench.workspaceId) || testWorkbench.snapshot?.instanceId !== customerCloud.instanceId)) throw new DomainError('TEST_WORKSPACE_INVALID', '真实客户测试空间配置不符', 503);
+  if (typeof orderRulesTrial !== 'boolean' || (orderRulesTrial && !(
+    (integratedTrial && appAccess.serviceOrigin === 'https://w39-integrated-trial.invalid') || testWorkbench?.workspaceId.startsWith('w43-')
+  ))) throw new DomainError('ORDER_RULES_TRIAL_SCOPE_INVALID', '新版金额和建议价仅在独立 W43 测试空间启用。', 503);
   const sourceProjection = testWorkbench ? prepareTestProjection(testWorkbench.snapshot) : null;
   const customerOnly = Boolean(cloudCustomers && !testWorkbench);
-  if (appRecognition !== undefined && !testWorkbench) throw new DomainError('RECOGNITION_SCOPE_DISABLED', '识别私有配置仅用于独立APP测试空间。', 503);
-  const recognitionProvider = createCommandRecognitionProvider(appRecognition);
+  if (appRecognition !== undefined && !testWorkbench && !recognitionScope) throw new DomainError('RECOGNITION_SCOPE_DISABLED', '识别私有配置仅用于独立APP测试空间。', 503);
+  const recognitionProvider = createRecognitionProvider(appRecognition);
+  const electronicReview = electronicPilot && recognitionProvider?.kind === 'CLOUD_RULES';
+  if (cloudPrint !== undefined && (!electronicReview || cloudPrint?.profile !== 'W49_TRIAL' ||
+      !['preflight', 'submit', 'query'].every(name => typeof cloudPrint.client?.[name] === 'function'))) {
+    throw new DomainError('PRINT_SCOPE', '云盒试印仅可用于原绑定手机的独立合成试点。', 503);
+  }
   const localFilename = join(dataDirectory, 'billing.sqlite');
   const appAccessFilename = join(dataDirectory, 'first-device.sqlite');
   const hasBillingFile = existsSync(localFilename);
@@ -96,7 +134,9 @@ export function createApplication({ dataDirectory = join(projectRoot, 'data', 'l
     } catch {
       if (appAccess) throw invalidAppAccessScope();
     } finally { probe?.close(); }
-    if (Boolean(appAccess) !== (previousScope === 'FIRST_DEVICE_TEST')) throw invalidAppAccessScope();
+    if (appAccess ? previousScope !== appAccess.profile : ['FIRST_DEVICE_TEST', 'FIRST_DEVICE_PAPER_PREVIEW'].includes(previousScope)) {
+      throw invalidAppAccessScope();
+    }
   }
   if (cloudCustomers && existsSync(localFilename)) {
     if (lstatSync(localFilename).isSymbolicLink()) throw new DomainError('CUSTOMER_CLOUD_CONFIG_INVALID', '客户云窗口目录无效', 503);
@@ -132,22 +172,32 @@ export function createApplication({ dataDirectory = join(projectRoot, 'data', 'l
   mkdirSync(dataDirectory, { recursive: true });
   const initialState = testWorkbench ? createTestWorkspaceState(sourceProjection, { workspaceId: testWorkbench.workspaceId }) : initialDataMode === 'DEMO' ? createDemoState() : createEmptyState();
   if (customerOnly) Object.assign(initialState, { uiScope: 'CUSTOMER_DATA_ONLY', customerCloudInstanceId: customerCloud.instanceId });
-  if (appAccess) initialState.uiScope = 'FIRST_DEVICE_TEST';
+  if (appAccess) initialState.uiScope = appAccess.profile;
   if (appAccess && existsSync(appAccessFilename) && lstatSync(appAccessFilename).isSymbolicLink()) throw new DomainError('APP_ACCESS_SCOPE_INVALID', '授权库路径无效', 503);
   const phoneAccess = appAccess ? openFirstDeviceAccess({ ...appAccess, now, filename: appAccessFilename }) : null;
+  const customerHistoryReturn = appDirect && (!phoneAccess || integratedTrial) && !customerOnly
+    ? { canSave: true }
+    : { canSave: false, unavailableReason: '当前工作台只提供退货预览。请使用支持客户退货的开单工作台。' };
   let store;
   try { store = createStore({ filename: localFilename, initialState }); }
   catch (error) { phoneAccess?.close(); throw error; }
-  const recognition = createAppRecognitionService({ store, provider: recognitionProvider, now });
-  const documents = createDocumentStore({ directory: join(dataDirectory, 'documents'), pythonPath });
+  const recognition = createAppRecognitionService({ store, provider: recognitionProvider, now, integratedTrial: recognitionScope });
+  const documents = createDocumentStore({ directory: join(dataDirectory, 'documents'), pythonPath,
+    paperPreview: testPaper, cloudOverlay: Boolean(cloudPrint) });
   const workspacePolicy = testWorkbench ? createTestBusinessPolicy({ workspaceId: testWorkbench.workspaceId, instanceId: customerCloud.instanceId }) : null;
-  const business = createBusinessService({ store, documentStore: documents, now, workspacePolicy });
+  const business = createBusinessService({ store, documentStore: documents, now, workspacePolicy,
+    integratedTrial: electronicReview ? recognitionScope : integratedTrial, orderRulesTrial });
   const intake = createIntakeService({ store, now });
   const masters = createMasterDataService({ store, now });
   const edge = createEdgeService({ store, now });
   const printing = createPrintService({ store, documentStore: documents, now,
     authenticateDevice: credentials => edge.authenticate(credentials, 'PRINT') });
   const directSales = createDirectSaleService({ business, printing });
+  const dispatch = cloudPrint && createCloudDispatch({ store, documents, printing, directSales, now,
+    scope: recognitionScope, client: cloudPrint.client });
+  let checked=null, checking=false, checkedAt=-Infinity;
+  const offset = dispatch && cloudPrint.offset && createOffsetOnce({
+    store, documents, dataDirectory, client:cloudPrint.offset });
   const diagnostics = createDiagnosticService({ store, documentStore: documents, now, workflow });
   const wecom = createWeComCallbackService({ store, protocol: callbackProtocol, keyId: wecomCallback?.keyId, now });
   let sourcePairing, wecomIntake, wecomIntakeStatus;
@@ -203,12 +253,60 @@ export function createApplication({ dataDirectory = join(projectRoot, 'data', 'l
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
     res.end(JSON.stringify({ ok: true, data }));
   }
+  async function readVoice(req) {
+    const limit = recognition.status().limits.maxAudioBytes;
+    const audioMimeType = (req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+    const audio = await new Promise((ready, reject) => {
+      const chunks = []; let size = 0, failed = false;
+      req.on('data', chunk => {
+        if (failed) return;
+        size += chunk.length;
+        if (size > limit) {
+          failed = true;
+          reject(new DomainError('RECOGNITION_AUDIO_TOO_LARGE', '录音超出当前入口大小，请分段后识别。', 413));
+        } else chunks.push(chunk);
+      });
+      req.on('error', reject);
+      req.on('aborted', () => reject(new DomainError('RECOGNITION_AUDIO_INCOMPLETE', '录音上传未完成，请保留原录音重试。')));
+      req.on('end', () => { if (!failed) ready(Buffer.concat(chunks)); });
+    });
+    return { operationId: req.headers['x-operation-id'], inputType: 'VOICE', audio, audioMimeType,
+      ...(req.headers['x-recognition-customer'] ? { customerId: req.headers['x-recognition-customer'] } : {}) };
+  }
+  function recognizeText(input, actor) {
+    if (Object.keys(input).some(key => !['operationId', 'text', 'customerId'].includes(key))) {
+      throw new DomainError('INVALID_INPUT', '识别请求只接受文字及已选客户。');
+    }
+    return recognition.recognize({ ...input, inputType: 'TEXT' }, actor);
+  }
+  const pilotReads = new Set(['/api/bootstrap', '/api/diagnostics', '/api/app-recognition/status',
+    '/api/customers/match', '/api/prices', '/api/orders', '/api/stats']);
+  const pilotWrites = new Set(['/api/app-access/challenge', '/api/app-access/approve', '/api/app-access/claim',
+    '/api/app/sales', '/api/app-recognition/text', '/api/app-recognition/voice']);
+  function allowedInPilot(method, pathname) {
+    if (method === 'POST') return pilotWrites.has(pathname);
+    return ['GET', 'HEAD'].includes(method) && (pilotReads.has(pathname) ||
+      /^\/api\/orders\/[^/]+$/.test(pathname) || /^\/api\/documents\/[a-f0-9-]{36}\.png$/.test(pathname));
+  }
   const server = http.createServer(async (req, res) => {
     try {
       const host = req.headers.host ?? '';
       const hostName = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
       if (!['127.0.0.1','localhost','::1'].includes(hostName)) throw new DomainError('LOCAL_ONLY', '本开发版只接受本机访问', 403);
       const url = new URL(req.url, `http://${host}`);
+      // Earlier native packages use a smaller request allowlist. A browser can
+      // rehearse the same trial with its own valid device session.
+      const agent = req.headers['user-agent'] ?? '';
+      const trialClient = integratedTrial && (!/(?:^|\s)YJZAlbum\/1(?=\s|$)/.test(agent) || /(?:^|\s)YJZIntegrated\/1(?=\s|$)/.test(agent));
+      // The user agent controls compatibility only. Access to data and writes
+      // still requires a valid bound device, and mutations require origin + CSRF.
+      const recognitionClient = electronicPilot && /(?:^|\s)YJZIntegrated\/1(?=\s|$)/.test(agent);
+      const reviewClient = trialClient || (recognitionClient && electronicReview);
+      const cloudClient = Boolean(dispatch && recognitionClient && electronicReview);
+      if (electronicPilot && url.pathname.startsWith('/api/') && !allowedInPilot(req.method, url.pathname)) {
+        throw new DomainError('NOT_FOUND', '接口不存在', 404);
+      }
+      const phonePaper = paperPreview || Boolean(trialClient);
       if (req.headers['sec-fetch-site'] === 'cross-site') throw new DomainError('CROSS_SITE', '请从本系统页面操作', 403);
       if (phoneAccess && req.method === 'POST' && url.pathname.startsWith('/api/app-access/')) {
         if (req.headers.origin && req.headers.origin !== phoneAccess.origin) throw new DomainError('ORIGIN_REJECTED', '来源不符', 403);
@@ -267,17 +365,28 @@ export function createApplication({ dataDirectory = join(projectRoot, 'data', 'l
           if (!phoneSession) res.setHeader('Set-Cookie', `${sessionCookieName}=${session}; HttpOnly; SameSite=Strict; Path=/`);
           const state = store.read();
           return json(res, { mode: phoneSession ? 'FIRST_DEVICE_TEST' : 'LOCAL_DEVELOPMENT', workflow, csrfToken: phoneSession?.csrf ?? csrf,
+            ...(recognitionClient ? { appRecognitionTrial: recognitionScope } : {}),
+            ...(recognitionClient && electronicReview ? { appElectronicReview: true } : {}),
+            ...(cloudClient ? { appCloudPrint: dispatch.capability, ...(offset && {appOffsetTrial:offset.view(),appUsbReadOnly:typeof cloudPrint.checkOnly==='function'}) } : {}),
+            ...(phonePaper ? { appPaperPreview: true } : {}),
+            ...(trialClient ? { appIntegratedTrial: integratedTrial } : {}),
+            ...(orderRulesTrial ? { orderRules: { automaticRounding: 'WHOLE_YUAN_FLOOR_V1', priceReference: true } } : {}),
             customerCloud: cloudCustomers ? { enabled: true, scope: 'CUSTOMER_DATA_ONLY' } : { enabled: false }, customers: state.customers, products: state.products,
             ...(testWorkbench ? { testWorkbench: testWorkbenchView(state) } : {}),
-            ...(testWorkbench && appDirect ? { appRecognitionReview: { supported: true, scope: 'TEST_ONLY' } } : {}),
-            customerHistoryReturn: { canSave: false, unavailableReason: '退货数量规则尚未确认，当前可核对预览，暂不能保存。' },
+            ...((testWorkbench || reviewClient) && appDirect ? { appRecognitionReview: { supported: true, scope: 'TEST_ONLY' } } : {}),
+            customerHistoryReturn: integratedTrial && !trialClient ? { canSave: false, unavailableReason: '请使用支持累计退货的联调版本。' } : customerHistoryReturn,
             prices: Object.values(state.prices), stats: business.getStats(), orders: business.listOrders(),
-            batches: appDirect ? [] : intake.listBatches(), jobs: appDirect ? [] : publicJobs(), printAttempts: printing.list(),
-            devices: edge.listDevices(), correctionSampleCount: state.correctionSamples.length });
+            batches: appDirect ? [] : intake.listBatches(), jobs: appDirect ? [] : publicJobs(),
+            printAttempts: cloudClient ? dispatch.list(state) : electronicPilot ? [] : printing.list(),
+            devices: electronicPilot ? [] : edge.listDevices(), correctionSampleCount: state.correctionSamples.length });
         }
         const cookie = (req.headers.cookie ?? '').split(';').map(s => s.trim()).find(s => s.startsWith(`${sessionCookieName}=`))?.slice(sessionCookieName.length + 1);
         if (!phoneSession && !constantEqual(cookie, session)) throw new DomainError('SESSION_REQUIRED', '本地会话已失效，请刷新页面', 401);
-        if (req.method === 'GET' && url.pathname === '/api/app-recognition/status') return json(res, recognition.status());
+        if (req.method === 'GET' && url.pathname === '/api/app-recognition/status') {
+          if (electronicPilot && !recognitionClient) return json(res, { configured: false, text: false, voice: false,
+            reason: '当前手机版本支持手工电子单，升级后可使用识别。' });
+          return json(res, recognition.status());
+        }
         if (cloudCustomers && req.method === 'GET' && url.pathname.startsWith('/api/customer-data/')) {
           const entries = [...url.searchParams.entries()];
           if (new Set(entries.map(([key]) => key)).size !== entries.length) throw new DomainError('INVALID_QUERY', '客户查询参数重复', 400);
@@ -297,26 +406,95 @@ export function createApplication({ dataDirectory = join(projectRoot, 'data', 'l
           if (phoneAccess) {
             if (!constantEqual(req.headers['x-csrf-token'], phoneSession.csrf)) throw new DomainError('CSRF_REQUIRED', '操作校验已失效，请刷新后重试', 403);
             if (req.headers.origin !== phoneAccess.origin) throw new DomainError('ORIGIN_REJECTED', '来源不符', 403);
-            if (url.pathname !== '/api/app/sales') throw new DomainError('APP_ACCESS_TEST_SCOPE', '首台授权联调仅允许保存电子测试单', 409);
+            const verifySession = () => phoneAccess.session(req.headers.cookie);
+            const actor = phoneAccess.actor;
+            const isSale = url.pathname === '/api/app/sales';
+            const isPreviewQueue = phonePaper && url.pathname === '/api/print-attempts';
+            const isReturn = trialClient && url.pathname === '/api/returns';
+            const isText = (recognitionClient || trialClient) && url.pathname === '/api/app-recognition/text';
+            if ((recognitionClient || trialClient) && url.pathname === '/api/app-recognition/voice') {
+              const input = await readVoice(req);
+              verifySession();
+              const response = await recognition.recognize(input, actor);
+              verifySession();
+              return json(res, response);
+            }
+            if (!isSale && !isPreviewQueue && !isReturn && !isText) throw new DomainError('APP_ACCESS_TEST_SCOPE', '此联调环境未开放当前操作', 409);
             const input = await body(req);
-            phoneAccess.session(req.headers.cookie);
-            if (input.mode !== 'ELECTRONIC' || Object.hasOwn(input, 'appRecognition')) throw new DomainError('APP_ACCESS_TEST_SCOPE', '首台授权联调仅支持手动电子测试单', 409);
-            return json(res, directSales.submit(input, phoneAccess.actor));
+            verifySession();
+            if (Object.hasOwn(input, 'appRecognition') && !(reviewClient && isSale)) throw new DomainError('APP_ACCESS_TEST_SCOPE', '此操作不能关联识别候选', 409);
+            // The original pilot gateway allows only the existing sales resource.
+            // A print-only envelope is exclusive and can never enter createSale.
+            const command = Object.hasOwn(input, 'printCommand');
+            if (command && (!cloudClient || req.url !== '/api/app/sales' || Object.keys(input).length !== 1)) {
+              throw new DomainError('PRINT_SCOPE', '请从已授权手机的原订单详情操作。', 409);
+            }
+            if (command && input.printCommand?.action === 'CHECK_USB1') {
+              const q=input.printCommand;
+              const same=()=>{
+                const v=offset?.view();
+                return v?.state==='READY' && v.id===q.trialId && v.orderId===q.orderId &&
+                  v.attemptId===q.attemptId && v.revision===1 && q.expectedRevision===1;
+              };
+              if (Object.keys(q).length!==5 || typeof cloudPrint.checkOnly!=='function' ||
+                  checking || offset?.busy() || performance.now()-checkedAt<30000 || !same()) {
+                throw new DomainError('OFFSET_LOCKED','本次未查询。请刷新原单，勿连续点击。',409);
+              }
+              checking=true;
+              checked=null;
+              checkedAt=performance.now();
+              try {
+                verifySession();
+                const result=await cloudPrint.checkOnly();
+                verifySession();
+                if (!same()) throw new DomainError('OFFSET_LOCKED','原单状态已变，请刷新。',409);
+                if (result?.kind==='USB1_CHECK_ONLY' && result.stage==='STATUS' &&
+                    result.reason==='READY' && result.reads===5 && Object.keys(result).length===4) {
+                  checked={session:phoneSession.csrf,until:performance.now()+120000};
+                }
+                return json(res,result);
+              } finally { checking=false; }
+            }
+            if (command && input.printCommand?.action === 'CALIBRATE_ONCE') {
+              if (!offset) throw new DomainError('OFFSET_LOCKED','当前未开放校准。',409);
+              // The pre-check belongs to one mobile session, is never shared
+              // or persisted, and is consumed before re-reading the printer.
+              const allow=()=>{
+                if (checking || !checked || !constantEqual(checked.session,phoneSession.csrf) ||
+                    performance.now()>=checked.until) {
+                  throw new DomainError('OFFSET_CHECK_REQUIRED','请先在本机检查打印机状态。',409);
+                }
+                checked=null;
+              };
+              const result = await offset.command(input.printCommand,verifySession,allow);
+              verifySession();
+              return json(res,result);
+            }
+
+            if (command || (isSale && cloudClient && input.mode === 'PAPER') ||
+                (isSale && offset?.busy())) {
+              throw new DomainError('OFFSET_LOCKED', '校准期间普通打印和补打暂停，请查看原记录。', 409);
+            }
+            if (isPreviewQueue) return json(res, printing.queue(input, actor));
+            if (isReturn) {
+              if (input.returnBasis !== 'CUSTOMER_HISTORY') throw new DomainError('CUSTOMER_RETURN_SCOPE_DISABLED', '试点按客户累计购货办理退货。', 409);
+              return json(res, business.createReturn(input, actor));
+            }
+            if (isText) {
+              const response = await recognizeText(input, actor);
+              verifySession();
+              return json(res, response);
+            }
+            if (input.mode !== 'ELECTRONIC' && !(phonePaper && input.mode === 'PAPER')) {
+              throw new DomainError('APP_ACCESS_TEST_SCOPE', '此联调环境仅支持电子测试单', 409);
+            }
+            return json(res, directSales.submit(input, actor));
           }
           if (!constantEqual(req.headers['x-csrf-token'], csrf)) throw new DomainError('CSRF_REQUIRED', '操作校验已失效，请刷新后重试', 403);
           if (['/api/app-recognition/text', '/api/app-recognition/voice'].includes(url.pathname) && req.headers.origin !== `http://${host}`) throw new DomainError('ORIGIN_REJECTED', '识别请求必须来自本系统当前页面。', 403);
           if (req.headers.origin && req.headers.origin !== `http://${host}`) throw new DomainError('ORIGIN_REJECTED', '来源不符', 403);
           if (url.pathname === '/api/app-recognition/voice') {
-            const limit = recognition.status().limits.maxAudioBytes;
-            const audioMimeType = (req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
-            const audio = await new Promise((ready, reject) => {
-              const chunks = []; let size = 0, failed = false;
-              req.on('data', chunk => { if (failed) return; size += chunk.length; if (size > limit) { failed = true; reject(new DomainError('RECOGNITION_AUDIO_TOO_LARGE', '录音超出当前入口大小，请分段后识别。', 413)); } else chunks.push(chunk); });
-              req.on('error', reject); req.on('aborted', () => reject(new DomainError('RECOGNITION_AUDIO_INCOMPLETE', '录音上传未完成，请保留原录音重试。')));
-              req.on('end', () => { if (!failed) ready(Buffer.concat(chunks)); });
-            });
-            return json(res, await recognition.recognize({ operationId: req.headers['x-operation-id'], inputType: 'VOICE', audio, audioMimeType,
-              ...(req.headers['x-recognition-customer'] ? { customerId: req.headers['x-recognition-customer'] } : {}) }, boss));
+            return json(res, await recognition.recognize(await readVoice(req), boss));
           }
           const input = await body(req);
           if (Object.hasOwn(input, 'appRecognition')) {
@@ -324,8 +502,7 @@ export function createApplication({ dataDirectory = join(projectRoot, 'data', 'l
             if (req.headers.origin !== `http://${host}`) throw new DomainError('ORIGIN_REJECTED', '识别关联开单须来自本系统当前页面。', 403);
           }
           if (url.pathname === '/api/app-recognition/text') {
-            if (Object.keys(input).some(key => !['operationId', 'text', 'customerId'].includes(key))) throw new DomainError('INVALID_INPUT', '识别请求只接受文字及已选客户。');
-            return json(res, await recognition.recognize({ ...input, inputType: 'TEXT' }, boss));
+            return json(res, await recognizeText(input, boss));
           }
           if (testWorkbench && url.pathname === '/api/test-workbench/refresh') {
             if (Object.keys(input).some(key => key !== 'operationId') || typeof input.operationId !== 'string' || !input.operationId.trim()) throw new DomainError('INVALID_INPUT', '测试资料同步操作无效');
@@ -337,10 +514,13 @@ export function createApplication({ dataDirectory = join(projectRoot, 'data', 'l
             return json(res, { product, testWorkbench: testWorkbenchView(store.read()) });
           }
           if (cloudCustomers) {
-            if (url.pathname === '/api/customers' || url.pathname === '/api/customer-data/customers') return json(res, await cloudCustomers.save(input));
+            if (url.pathname === '/api/customers' || url.pathname === '/api/customer-data/customers') {
+              if (orderRulesTrial) throw new DomainError('ORDER_RULES_TRIAL_SOURCE_READ_ONLY', 'W43 使用来源资料副本，请在试点内验证开单和测试价。', 409);
+              return json(res, await cloudCustomers.save(input));
+            }
             if (customerOnly) throw new DomainError('CUSTOMER_DATA_SCOPE_ONLY', '当前窗口用于云端客户资料，开单和其他功能请使用对应测试入口', 409);
           }
-          if (testWorkbench && (url.pathname === '/api/returns' || url.pathname === '/api/products' || url.pathname === '/api/devices' || url.pathname.startsWith('/api/devices/') || url.pathname.startsWith('/api/intake/') || url.pathname.startsWith('/api/source-pairing/'))) throw new DomainError('TEST_WORKSPACE_SCOPE', '测试来源主档请用专用补齐入口；退货保存和设备接入仍关闭。', 409);
+          if (testWorkbench && (url.pathname === '/api/products' || url.pathname === '/api/devices' || url.pathname.startsWith('/api/devices/') || url.pathname.startsWith('/api/intake/') || url.pathname.startsWith('/api/source-pairing/'))) throw new DomainError('TEST_WORKSPACE_SCOPE', '测试来源主档请用专用补齐入口，设备接入仍关闭。', 409);
           if (url.pathname.startsWith('/api/source-pairing/')) {
             if (!sourcePairing) throw new DomainError('SOURCE_PAIRING_NOT_CONFIGURED', '企微来源绑定尚未配置，暂不能授权转单。', 503);
             if (url.pathname === '/api/source-pairing/register') return json(res, sourcePairing.register(input, boss));
@@ -365,7 +545,15 @@ export function createApplication({ dataDirectory = join(projectRoot, 'data', 'l
             if (appDirect && (Object.hasOwn(input, 'sourceJobId') || Object.hasOwn(input, 'candidateVersion'))) throw new DomainError('LEGACY_INTAKE_RETIRED', 'APP直接开单不接受旧转发识别来源。', 410);
             return json(res, business.createSale(input, boss));
           }
-          if (url.pathname === '/api/returns') return json(res, business.createReturn(input, boss));
+          if (url.pathname === '/api/returns') {
+            if (input.returnBasis === 'CUSTOMER_HISTORY' && !customerHistoryReturn.canSave) {
+              throw new DomainError('CUSTOMER_RETURN_SCOPE_DISABLED', customerHistoryReturn.unavailableReason, 409);
+            }
+            if (testWorkbench && input.returnBasis !== 'CUSTOMER_HISTORY') {
+              throw new DomainError('TEST_WORKSPACE_SCOPE', '测试工作台按客户累计购货办理退货。', 409);
+            }
+            return json(res, business.createReturn(input, boss));
+          }
           if (url.pathname === '/api/intake/messages') return json(res, intake.receive(input));
           if (url.pathname === '/api/customers') return json(res, masters.saveCustomer(input, boss));
           if (url.pathname === '/api/products') return json(res, masters.saveProduct(input, boss));
@@ -384,9 +572,12 @@ export function createApplication({ dataDirectory = join(projectRoot, 'data', 'l
         if (req.method !== 'GET') throw new DomainError('METHOD_NOT_ALLOWED', '请求方式不支持', 405);
         if (url.pathname === '/api/diagnostics') return json(res, diagnostics.run());
         if (url.pathname === '/api/prices') return json(res, business.quote(Object.fromEntries(url.searchParams)));
-        if (url.pathname === '/api/return-prices') return json(res, business.returnQuote(Object.fromEntries(url.searchParams)));
+        if (url.pathname === '/api/return-prices') {
+          const input = Object.fromEntries(url.searchParams);
+          return json(res, customerHistoryReturn.canSave ? business.returnPreview(input) : business.returnQuote(input));
+        }
         if (url.pathname === '/api/orders') return json(res, masters.queryOrders(Object.fromEntries(url.searchParams)));
-        if (url.pathname === '/api/stats') return json(res, masters.getPeriodStats(Object.fromEntries(url.searchParams)));
+        if (url.pathname === '/api/stats') return json(res, (orderRulesTrial ? business : masters).getPeriodStats(Object.fromEntries(url.searchParams)));
         if (url.pathname === '/api/intake/status') {
           const entries = [...url.searchParams.entries()];
           if (entries.some(([key, value]) => !['offset', 'limit'].includes(key) || !/^(0|[1-9][0-9]*)$/.test(value))
@@ -462,7 +653,7 @@ export function createApplication({ dataDirectory = join(projectRoot, 'data', 'l
       await new Promise((ready, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', ready); });
       return `http://127.0.0.1:${server.address().port}`;
     },
-    async close() { clearInterval(scheduler); await new Promise(resolveClose => server.listening ? server.close(resolveClose) : resolveClose()); store.close(); phoneAccess?.close(); },
+    async close() { clearInterval(scheduler); await new Promise(resolveClose => server.listening ? server.close(resolveClose) : resolveClose()); await offset?.close(); await dispatch?.close(); store.close(); phoneAccess?.close(); },
   };
 }
 

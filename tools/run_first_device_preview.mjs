@@ -5,13 +5,20 @@ import { createApplication } from '../src/server.mjs';
 
 const defaultDirectory = fileURLToPath(new URL('../data/first-device-test-w33', import.meta.url));
 
-export async function startFirstDevicePreview({ configFile, dataDirectory = defaultDirectory, port = 3226 }) {
+export async function startFirstDevicePreview({ configFile, recognitionConfigFile, cloudPrint, dataDirectory = defaultDirectory, port = 3226 }) {
   const info = lstatSync(configFile);
   if (!info.isFile() || info.isSymbolicLink() || info.size > 2048) throw new Error('首台授权配置文件无效');
   const config = JSON.parse(readFileSync(configFile, 'utf8'));
+  const fields = ['handoffKey', 'ownerSubject', 'serviceOrigin'];
   if (!config || typeof config !== 'object' || Array.isArray(config) ||
-      Object.keys(config).sort().join(',') !== 'handoffKey,ownerSubject,serviceOrigin') throw new Error('首台授权配置字段无效');
-  const app = createApplication({ dataDirectory, appAccess: { ...config, profile: 'FIRST_DEVICE_TEST' } });
+      Object.keys(config).sort().join(',') !== fields.sort().join(',')) throw new Error('首台授权配置字段无效');
+  let appRecognition;
+  if (recognitionConfigFile !== undefined) {
+    const configInfo = lstatSync(recognitionConfigFile);
+    if (!configInfo.isFile() || configInfo.isSymbolicLink() || configInfo.size > 8192) throw new Error('识别私有配置无效');
+    appRecognition = JSON.parse(readFileSync(recognitionConfigFile, 'utf8'));
+  }
+  const app = createApplication({ dataDirectory, cloudPrint, appRecognition, appAccess: { ...config, profile: 'FIRST_DEVICE_TEST', ...(appRecognition ? { recognitionOnly: true } : {}) } });
   try { return { app, address: await app.start({ port }) }; }
   catch (error) { await app.close(); throw error; }
 }

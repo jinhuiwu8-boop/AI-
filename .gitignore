@@ -19,3 +19,11 @@ __pycache__/
 /docs/assets/
 /docs/旧项目参考资料/
 /docs/旧项目可复用资产评估_2026-10-30.md
+*.apk
+*.aab
+*.p12
+*.key
+*.pem
+app-access.json
+app-recognition.json
+cloud-print.json

@@ -1,0 +1,33 @@
+(yjz_w33_test_upstream) {
+	reverse_proxy 127.0.0.1:3226 {
+		header_up Host 127.0.0.1:3226
+		transport http {
+			dial_timeout 3s
+			response_header_timeout 20s
+		}
+	}
+}
+
+w33-test.jingfeiyunjiuzhang.cn {
+	@w33_read {
+		method GET HEAD
+		path /mobile /mobile.css /mobile-app.mjs /app.mjs /app-recognition.mjs /source-pairing.mjs /intake-status.mjs /cloud-customers.mjs /test-workbench.mjs /api/bootstrap /api/diagnostics /api/app-recognition/status /api/customers/match /api/prices /api/orders /api/orders/* /api/stats /api/documents/*.png
+	}
+	@w33_write {
+		method POST
+		path /api/app-access/challenge /api/app-access/approve /api/app-access/claim /api/app/sales
+	}
+
+	handle @w33_read {
+		import yjz_w33_test_upstream
+	}
+	handle @w33_write {
+		request_body {
+			max_size 524288
+		}
+		import yjz_w33_test_upstream
+	}
+	handle {
+		respond 404
+	}
+}

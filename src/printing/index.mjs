@@ -9,7 +9,11 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const possibleSubmission = ['SUBMIT_INTENT', 'SPOOLER_ACCEPTED', 'UNCERTAIN'];
 const retryable = ['PAPER_NOT_PRINTED', 'FAILED_BEFORE_SPOOL'];
 const boss = actor => { if (actor?.role !== 'boss' || actor.active !== true) fail('FORBIDDEN', '仅当前授权老板可操作', 403); };
-function testMetadata(order) {
+function testMetadata(order, scope) {
+  if (scope === 'FIRST_DEVICE_PAPER_PREVIEW' || (scope === 'FIRST_DEVICE_TEST' && order.testWorkspaceId == null && order.sourceCloudInstanceId == null)) {
+    if (order.testOnly !== true) fail('INVALID_PRINT_ORDER', '测试订单缺少隔离标记', 409);
+    return { testOnly: true };
+  }
   if (order.testOnly !== true) return {};
   if (typeof order.testWorkspaceId !== 'string' || !order.testWorkspaceId || typeof order.sourceCloudInstanceId !== 'string' || !order.sourceCloudInstanceId) fail('INVALID_PRINT_ORDER', '测试订单缺少绑定标记', 409);
   return { testOnly: true, testWorkspaceId: order.testWorkspaceId, sourceCloudInstanceId: order.sourceCloudInstanceId };
@@ -23,7 +27,7 @@ function equalHash(raw, digest) {
     && timingSafeEqual(Buffer.from(hash(raw), 'hex'), Buffer.from(digest, 'hex'));
 }
 function publicAttempt(attempt) {
-  const { leaseTokenHash, receiptSignature, reconciledReceiptSignature, ...value } = attempt;
+  const { leaseTokenHash, receiptSignature, reconciledReceiptSignature, cloud, ...value } = attempt;
   return clone(value);
 }
 function documentMetadata(value) {
@@ -73,8 +77,8 @@ export function createPrintService({ store, documentStore, now = () => new Date(
     if (!frozen || frozen.id !== order.id || frozen.type !== 'SALE') fail('ORDER_SNAPSHOT_MISSING', '缺少对应冻结销售版本', 409);
     return clone(frozen);
   }
-  function materialize(attempt, order) {
-    Object.assign(attempt, testMetadata(order));
+  function materialize(attempt, order, scope) {
+    Object.assign(attempt, testMetadata(order, scope));
     if (attempt.document?.mimeType === 'application/pdf') {
       attempt.document = documentMetadata(attempt.document);
       attempt.documentId = attempt.document.id; attempt.documentSha256 = attempt.document.sha256;
@@ -152,7 +156,7 @@ export function createPrintService({ store, documentStore, now = () => new Date(
               '此版本已有打印尝试，请处理原任务；未出纸须使用明确补打入口', 409);
           }
           existing.copies = 1;
-          materialize(existing, order);
+          materialize(existing, order, state.uiScope);
           return publicAttempt(existing);
         }
         // Only attempts never handed to a device can be superseded silently.
@@ -162,7 +166,7 @@ export function createPrintService({ store, documentStore, now = () => new Date(
         }
         const attempt = { id: randomUUID(), orderId: order.id, revision: order.revision,
           status: 'PENDING_DEVICE', copies: 1, createdAt: time().toISOString() };
-        materialize(attempt, order); state.printAttempts.push(attempt);
+        materialize(attempt, order, state.uiScope); state.printAttempts.push(attempt);
         return publicAttempt(attempt);
       }, command.orderId);
     },
@@ -318,7 +322,7 @@ export function createPrintService({ store, documentStore, now = () => new Date(
           reprintOf: original.id, rootAttemptId: original.rootAttemptId ?? original.id,
           document: clone(original.document), snapshotSha256: original.snapshotSha256,
           documentId: original.document.id, documentSha256: original.document.sha256,
-          calibrationStatus: original.document.calibrationStatus, ...testMetadata(order) };
+          calibrationStatus: original.document.calibrationStatus, ...testMetadata(order, state.uiScope) };
         state.printAttempts.push(attempt);
         return publicAttempt(attempt);
       });

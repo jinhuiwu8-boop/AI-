@@ -2,6 +2,7 @@ package cn.yunjiuzhang.billing;
 
 /** Legacy builds remain closed. W33 additionally requires a validated native claim. */
 public final class BusinessAccess {
+    public static final String INTEGRATED_UA_TOKEN = "YJZIntegrated/1";
     private BusinessAccess() { }
 
     public static boolean canOpenWorkbench() { return false; }
@@ -17,6 +18,11 @@ public final class BusinessAccess {
     }
 
     public static boolean canRequest(boolean featureEnabled, boolean claimedSession, OriginPolicy origin, String url, String method) {
+        return canRequest(featureEnabled, claimedSession, false, origin, url, method);
+    }
+
+    public static boolean canRequest(boolean featureEnabled, boolean claimedSession, boolean integratedTrial,
+            OriginPolicy origin, String url, String method) {
         if (!canOpenWorkbench(featureEnabled, origin, claimedSession) || !origin.allowsNavigation(url)) return false;
         if ("GET".equals(method)) return true;
         if (!"POST".equals(method)) return false;
@@ -25,7 +31,11 @@ public final class BusinessAccess {
             if (parsed.getRawQuery() != null || parsed.getRawFragment() != null) return false;
             // W33 is a synthetic electronic-sale slice. The server also checks
             // the mode, active binding and session for every business request.
-            return "/api/app/sales".equals(parsed.getRawPath());
+            String path = parsed.getRawPath();
+            if ("/api/app/sales".equals(path)) return true;
+            return integratedTrial && ("/api/returns".equals(path)
+                    || "/api/app-recognition/text".equals(path) || "/api/app-recognition/voice".equals(path)
+                    || "/api/print-attempts".equals(path));
         } catch (java.net.URISyntaxException invalid) { return false; }
     }
 }

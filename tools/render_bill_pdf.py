@@ -1,6 +1,8 @@
 """130x190mm variable layer for the supplied Wenbo paper; calibration is draft."""
 import io
 import json
+import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -14,12 +16,59 @@ from reportlab.lib.units import mm
 TEST_MARK = '测试单 · 不作正式交易凭证'
 
 
+def register_chinese_font(codepoints):
+    """Only trusted process environment selects fonts, never the input envelope.
+
+    Explicit configuration fails closed (including CFF/OpenType outlines that
+    ReportLab TTFont cannot embed); it never silently falls back to Windows.
+    """
+    configured = 'BILL_PDF_FONT_PATH' in os.environ
+    index_text = os.environ.get('BILL_PDF_FONT_INDEX', '0')
+    if not re.fullmatch(r'0|[1-9][0-9]*', index_text) or len(index_text) > 5:
+        raise ValueError('BILL_PDF_FONT_INDEX must be a nonnegative collection index')
+    index = int(index_text)
+    if not configured and 'BILL_PDF_FONT_INDEX' in os.environ:
+        raise ValueError('BILL_PDF_FONT_INDEX requires BILL_PDF_FONT_PATH')
+    if configured:
+        path = Path(os.environ['BILL_PDF_FONT_PATH'])
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError('BILL_PDF_FONT_PATH must name an existing absolute font file')
+        with path.open('rb') as source:
+            signature = source.read(4)
+        if signature not in (b'\x00\x01\x00\x00', b'true', b'ttcf'):
+            raise ValueError('Configured PDF font requires TrueType outlines; CFF outlines are unsupported')
+        if signature != b'ttcf' and index != 0:
+            raise ValueError('A standalone TrueType font requires collection index zero')
+        candidates = [(path, index)]
+    else:
+        candidates = [(Path('C:/Windows/Fonts/simsun.ttc'), 0),
+                      (Path('C:/Windows/Fonts/msyh.ttc'), 0)]
+    for font_path, face_index in candidates:
+        if not font_path.is_file():
+            continue
+        try:
+            font = TTFont('WenboChinese', str(font_path), subfontIndex=face_index)
+        except Exception as error:
+            if configured:
+                raise ValueError('Configured PDF font is not a supported TrueType face/index; CFF outlines are unsupported') from error
+            continue
+        if all(font.face.charToGlyph.get(codepoint) for codepoint in codepoints):
+            pdfmetrics.registerFont(font)
+            return
+        if configured:
+            raise ValueError('Configured PDF font does not cover all document fields')
+    raise ValueError('No installed Chinese font covers all document fields')
+
+
 def render(envelope):
     order = envelope['snapshot']
     template = envelope.get('template', {})
     rows = order['items']
     if order.get('type') != 'SALE' or not isinstance(rows, list) or not 1 <= len(rows) <= 100:
         raise ValueError('Only confirmed sales variable layers are supported')
+    paper_preview = envelope.get('layout') == 'wenbo-130x190-pagination-preview'
+    if paper_preview and order.get('testOnly') is not True:
+        raise ValueError('Paper pagination preview requires a test sale')
     labels = [order['customerName']]
     for item in rows:
         labels.extend((item['productName'], item['unit']))
@@ -30,14 +79,7 @@ def render(envelope):
     # supplementary characters, even when the installed font has the glyph.
     if any(codepoint > 0xFFFF for codepoint in codepoints):
         raise ValueError('The PDF renderer cannot reliably encode this customer or product text')
-    for font_path in (Path('C:/Windows/Fonts/simsun.ttc'), Path('C:/Windows/Fonts/msyh.ttc')):
-        if font_path.is_file():
-            font = TTFont('WenboChinese', str(font_path), subfontIndex=0)
-            if all(font.face.charToGlyph.get(codepoint) for codepoint in codepoints):
-                pdfmetrics.registerFont(font)
-                break
-    else:
-        raise ValueError('No installed Chinese font covers all document fields')
+    register_chinese_font(codepoints)
     # Source-photo normalized coordinates are a review draft, never an assertion
     # that the physical iP110 feed has been calibrated.
     width, height = 130 * mm, 190 * mm
@@ -80,7 +122,13 @@ def render(envelope):
             # its right rule at X954, without moving the Yuan or Jiao digits.
             text(947, y, '.', 4.5 * mm, 10, center=True, font='Helvetica')
     stamp = datetime.fromisoformat(order['createdAt'].replace('Z', '+00:00')).astimezone(ZoneInfo('Asia/Shanghai'))
-    pages = [rows[n:n+15] for n in range(0, len(rows), 15)]
+    page_capacity = 10 if paper_preview else 15
+    pages = [rows[n:n + page_capacity] for n in range(0, len(rows), page_capacity)]
+    if paper_preview and len(pages) > 1 and len(pages[-1]) < 4:
+        # Use the W28 rehearsal split to leave a readable final group.
+        moved = 4 - len(pages[-1])
+        pages[-1] = pages[-2][-moved:] + pages[-1]
+        pages[-2] = pages[-2][:-moved]
     for page_number, page_rows in enumerate(pages):
         if order.get('testOnly') is True:
             pdf.saveState()
@@ -94,6 +142,8 @@ def render(envelope):
         text(812, 292, stamp.strftime('%Y'), 9 * mm, 9, font='Helvetica')
         text(919, 292, stamp.strftime('%m'), 5 * mm, 9, font='Helvetica')
         text(996, 292, stamp.strftime('%d'), 5 * mm, 9, font='Helvetica')
+        if paper_preview and len(pages) > 1:
+            text(970, 110, f'{page_number + 1}/{len(pages)}', 12 * mm, 9, center=True, font='Helvetica')
         for index, item in enumerate(page_rows):
             y = 420 + 64.8 * index
             text(76, y, item['productName'], 35 * mm, 9)

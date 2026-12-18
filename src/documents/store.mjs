@@ -7,9 +7,10 @@ import { DomainError } from '../shared/errors.mjs';
 
 const script = fileURLToPath(new URL('../../tools/render_bill_image.py', import.meta.url));
 const paperScript = fileURLToPath(new URL('../../tools/render_bill_pdf.py', import.meta.url));
+const trialOverlay = fileURLToPath(new URL('../../tools/render_w49_overlay.py', import.meta.url));
 const bundledPython = 'C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe';
 
-export function createDocumentStore({ directory, pythonPath = process.env.BILLING_PYTHON || bundledPython }) {
+export function createDocumentStore({ directory, pythonPath = process.env.BILLING_PYTHON || bundledPython, paperPreview = false, cloudOverlay = false }) {
   const root = resolve(directory);
   mkdirSync(root, { recursive: true });
   function persist(bytes, extension, mimeType, snapshot, extra = {}) {
@@ -44,15 +45,19 @@ export function createDocumentStore({ directory, pythonPath = process.env.BILLIN
       return persist(png, 'png', 'image/png', snapshot);
     },
     savePaper(snapshot, template = {}) {
-      const rendered = spawnSync(pythonPath, ['-X', 'utf8', paperScript], {
-        input: Buffer.from(JSON.stringify({ snapshot, template })), timeout: 15000,
+      const layout = cloudOverlay ? 'w49-ip110-right-edge-trial' : paperPreview ? 'wenbo-130x190-pagination-preview' : 'wenbo-130x190-draft2';
+      if (cloudOverlay && (snapshot?.type !== 'SALE' || snapshot.testOnly !== true)) {
+        throw new DomainError('TRIAL_SALE_REQUIRED', '云盒试印仅支持已核对的合成销售单。', 409);
+      }
+      const rendered = spawnSync(pythonPath, ['-B', '-X', 'utf8', cloudOverlay ? trialOverlay : paperScript], {
+        input: Buffer.from(JSON.stringify(cloudOverlay ? { snapshot } : { snapshot, template, layout })), timeout: 15000,
         maxBuffer: 16 * 1024 * 1024, windowsHide: true,
       });
       if (rendered.error || rendered.status !== 0 || !rendered.stdout?.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
         throw new DomainError('DOCUMENT_NOT_PERSISTED', '套打PDF生成失败或金额超出纸面，请核对后重试。', 503);
       }
       return persist(rendered.stdout, 'pdf', 'application/pdf', snapshot, {
-        templateId: 'wenbo-130x190-draft2', calibrationStatus: 'UNVALIDATED',
+        templateId: layout, calibrationStatus: 'UNVALIDATED',
         widthMm: 130, heightMm: 190,
       });
     },

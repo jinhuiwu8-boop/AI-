@@ -11,6 +11,20 @@ function text(value, label, max, required = false) {
   if (typeof value !== 'string' || value.length > max || (required && !value.trim())) fail('INVALID_MASTER', `${label}必须为${required ? '非空且' : ''}不超过${max}字符的文本`);
   return value.trim();
 }
+function productRecognitionAliases(value, customers) {
+  if (!Array.isArray(value) || value.length > 100) fail('INVALID_MASTER', '商品别名须为不超过100个的列表');
+  const customerIds = new Set(customers.map(customer => customer.id));
+  const aliases = new Map();
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || Object.keys(entry).length !== 2
+      || !Object.hasOwn(entry, 'name') || !Object.hasOwn(entry, 'customerId')) fail('INVALID_MASTER', '每个商品别名须填写名称和适用客户');
+    const name = text(typeof entry.name === 'string' ? entry.name.trim() : entry.name, '商品别名', 200, true);
+    const { customerId } = entry;
+    if (customerId !== null && (typeof customerId !== 'string' || !customerIds.has(customerId))) fail('INVALID_MASTER', '商品别名的适用客户必须在当前主档中');
+    aliases.set(JSON.stringify([customerId, name]), { name, customerId });
+  }
+  return [...aliases.values()];
+}
 function version(value) { return String(value.version ?? 1); }
 function safe(value) {
   if (value > BigInt(Number.MAX_SAFE_INTEGER) || value < BigInt(Number.MIN_SAFE_INTEGER)) fail('AMOUNT_OVERFLOW', '统计金额超出范围');
@@ -104,8 +118,7 @@ export function createMasterDataService({ store, now = () => new Date().toISOStr
     if (input.expectedVersion !== version(existing)) fail('MASTER_VERSION_CONFLICT', '主档已变化，请重新读取', 409);
     return existing;
   }
-  function record(state, collection, input, fields) {
-    const existing = prior(collection, input);
+  function record(collection, existing, fields) {
     const result = { ...fields, id: existing?.id ?? randomUUID(), version: existing ? String(Number(version(existing)) + 1) : '1', createdAt: existing?.createdAt ?? now(), updatedAt: now() };
     if (existing) collection[collection.indexOf(existing)] = result; else collection.push(result);
     return result;
@@ -116,12 +129,17 @@ export function createMasterDataService({ store, now = () => new Date().toISOStr
       if (!Array.isArray(providedAliases) || providedAliases.length > 100) fail('INVALID_MASTER', '客户别名须为不超过100个的列表');
       const aliases = [...new Set(providedAliases.map(value => text(value, '别名', 200, true)))];
       const fields = { name: text(input.name, '客户名称', 200, true), address: text(input.address, '地址', 500, true), contact: text(input.contact ?? '', '联系人', 100), phone: text(input.phone ?? '', '联系电话', 100), aliases };
-      return record(state, state.customers, input, fields);
+      return record(state.customers, prior(state.customers, input), fields);
     }); },
     saveProduct(input, actor) { return write('SAVE_PRODUCT', input, actor, state => {
       if (!Array.isArray(input.units) || !input.units.length || input.units.length > 2 || input.units.some(unit => !['箱', '瓶'].includes(unit)) || new Set(input.units).size !== input.units.length) fail('INVALID_MASTER', '商品单位须为不重复的箱或瓶');
       if (!Number.isSafeInteger(input.bottlesPerCase) || input.bottlesPerCase <= 0) fail('INVALID_MASTER', '每箱瓶数必须为正安全整数');
-      return record(state, state.products, input, { name: text(input.name, '商品名称', 200, true), units: [...input.units], bottlesPerCase: input.bottlesPerCase });
+      const fields = { name: text(input.name, '商品名称', 200, true), units: [...input.units], bottlesPerCase: input.bottlesPerCase };
+      const existing = prior(state.products, input);
+      if (Object.hasOwn(input, 'recognitionAliases')) fields.recognitionAliases = productRecognitionAliases(input.recognitionAliases, state.customers);
+      else if (existing && Object.hasOwn(existing, 'recognitionAliases')) fields.recognitionAliases = existing.recognitionAliases;
+      if (existing && Object.hasOwn(existing, 'active')) fields.active = existing.active;
+      return record(state.products, existing, fields);
     }); },
     matchCustomer(value) {
       const query = text(value, '客户匹配文本', 500, true);

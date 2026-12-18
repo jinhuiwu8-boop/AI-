@@ -35,9 +35,552 @@ const directSubmissionStatuses = new Set(['ELECTRONIC_SAVED', 'PRINT_PREPARED', 
 function isLegacyWorkflow() { return data?.workflow === 'LEGACY_WECOM'; }
 function isCustomerCloud() { return data?.customerCloud?.enabled === true; }
 function isTestWorkbench() { return isRealCustomerTestWorkbench(data); }
+function isPaperPreview() { return data?.mode === 'FIRST_DEVICE_TEST' && data.appPaperPreview === true; }
+function isElectronicOnlyPhone() {
+  return data?.mode === 'FIRST_DEVICE_TEST' && !data.appIntegratedTrial && !isPaperPreview() && !isCustomerCloud();
+}
+function recognitionTrialScope() {
+  const scope = data?.appRecognitionTrial;
+  return isElectronicOnlyPhone() && scope?.cloudInstanceId === 'synthetic-first-device' &&
+    typeof scope.workspaceId === 'string' && /^first-device-[a-f0-9]{20}$/.test(scope.workspaceId) ? scope : null;
+}
+function canReviewElectronic() {
+  return Boolean(recognitionTrialScope()) && data.workflow === 'APP_DIRECT' && data.appElectronicReview === true &&
+    data.appRecognitionReview?.supported === true && data.appRecognitionReview.scope === 'TEST_ONLY';
+}
+function testPdfOnly() { return isTestWorkbench() || isPaperPreview(); }
+function canPreparePaper() { return data?.mode !== 'FIRST_DEVICE_TEST' || isPaperPreview(); }
 function isCustomerOnlyScope() { return isCustomerCloud() && !isTestWorkbench(); }
 function testLabel(value) { return isTestWorkbench() ? `测试 · ${value}` : value; }
 let bootstrapGeneration = 0;
+// Android may reuse the previous document after a successful device claim.
+// The new HttpOnly cookie can outlive the token held in the previous page.
+// Check the current session before a write, without replacing the user's draft.
+let electronicView = 0;
+// Inlined by prepare-web.py in the W46R module. No new routes or general print permissions.
+const cloudCommands = '/api/print-attempts';
+const paperConsent = 'TEST_USB1';
+const localQueries = new Map();
+function canCloudPrint(boot = data) {
+  const c = boot?.appCloudPrint;
+  return canReviewElectronic() && document.body.dataset.presentation === 'mobile' &&
+    /(?:^|\s)YJZIntegrated\/1(?=\s|$)/.test(navigator.userAgent) &&
+    boot.customerCloud?.enabled === false && !boot.testWorkbench &&
+    c?.profile === 'W49_TRIAL' && c.printer === 'Canon iP110 series' && c.port === 'USB1' &&
+    c.copies === 1 && Object.keys(c).length === 4 && Array.isArray(boot.printAttempts);
+}
+function cloudOrder(order) {
+  const scope = recognitionTrialScope();
+  return scope && order?.type === 'SALE' && order.testOnly === true && !order.sourceJobId &&
+    ['ELECTRONIC', 'PAPER'].includes(order.mode) && Number.isSafeInteger(order.revision) &&
+    (order.testWorkspaceId === scope.workspaceId && order.sourceCloudInstanceId === scope.cloudInstanceId ||
+     order.testWorkspaceId == null && order.sourceCloudInstanceId == null && !order.appRecognition);
+}
+function lastCloudAttempt(order, boot = data) {
+  return boot.printAttempts.filter(a => a.orderId === order.id && a.revision === order.revision).at(-1);
+}
+function cloudReceipt(a, orderId, revision) {
+  return a?.orderId === orderId && a.revision === revision && a.copies === 1 &&
+    typeof a.id === 'string' && a.id.length === 36 && typeof a.message === 'string' && a.message.trim() &&
+    ['PENDING_DEVICE','SUBMIT_INTENT','SPOOLER_ACCEPTED','FAILED_BEFORE_SPOOL','UNCERTAIN',
+      'PAPER_CONFIRMED','PAPER_NOT_PRINTED'].includes(a.status) &&
+    ['canQuery','canConfirm','canConfirmMissing','canReprint'].every(key => typeof a[key] === 'boolean');
+}
+function cloudDelay(a) {
+  const local = (localQueries.get(a.id) || 0) - performance.now();
+  const remote = a.lastCheckedAt ? Date.parse(a.lastCheckedAt) + 10000 - Date.now() : 0;
+  return Number.isFinite(remote) ? Math.max(0, local, remote) : Infinity;
+}
+function cloudAllowed(a, action, printed) {
+  if (action === 'PRINT') return !a || (a.status === 'PENDING_DEVICE' && !a.documentId);
+  if (action === 'QUERY') return a?.canQuery === true && cloudDelay(a) === 0;
+  if (action === 'PAPER') return a?.canConfirm === true && (printed === true || printed === false && a.canConfirmMissing === true);
+  return action === 'REPRINT' && a?.canReprint === true;
+}
+function cloudRequest(attempt) {
+  return attempt?.cloudWorkspace || attempt?.path === cloudCommands ||
+    attempt?.path === '/api/app/sales' && (attempt.payload?.cloudConsent === paperConsent ||
+      attempt.payload?.mode === 'PAPER' || Object.hasOwn(attempt.payload || {},'printCommand'));
+}
+function cloudTarget(attempt) {
+  return attempt.path === cloudCommands ? route === 'orders' && detailOrderId === attempt.payload.orderId : route === 'create';
+}
+// A changed attempt can mean the first response was lost. Read that state;
+// never turn an old intention into a new dispatch, even on a manual retry.
+function checkCloudSession(boot, attempt) {
+  if (!canCloudPrint() || !canCloudPrint(boot) || !cloudTarget(attempt) ||
+      attempt.cloudWorkspace !== boot.appRecognitionTrial.workspaceId) return false;
+  const p = attempt.payload;
+  if (attempt.path === '/api/app/sales') return p.mode === 'PAPER' && p.checked && p.cloudConsent === paperConsent;
+  const order = byId(boot.orders, p.orderId);
+  if (!cloudOrder(order) || order.revision !== p.expectedRevision) return false;
+  const a = lastCloudAttempt(order, boot);
+  if (a && !cloudReceipt(a, order.id, order.revision)) return false;
+  if ((p.action !== 'PRINT' && a?.id !== p.attemptId) || !cloudAllowed(a, p.action, p.printed)) {
+    data.printAttempts = boot.printAttempts;
+    const error = new Error('打印状态已更新。本次未发送，请在原单核对最新状态。');
+    error.cloudChanged = true;
+    throw error;
+  }
+  return true;
+}
+function validCloudResult(p, a) {
+  if (!cloudReceipt(a, p.orderId, p.expectedRevision)) return false;
+  if (p.action === 'PRINT') return true;
+  if (p.action === 'REPRINT') return a.reprintOf === p.attemptId;
+  return a.id === p.attemptId && (p.action === 'QUERY' ||
+    a.status === (p.printed ? 'PAPER_CONFIRMED' : 'PAPER_NOT_PRINTED'));
+}
+function cloudDialog({ title, context, check, label, proceed, printing = false }) {
+  if (busy || !canCloudPrint() || document.hidden || main.querySelector('.cloud-dialog')) return;
+  const view = electronicView;
+  const draft = bill;
+  const frozen = billFingerprint();
+  const activeOrder = detailOrderId;
+  const control = h('input', { type: 'checkbox' });
+  const send = button(label, () => {
+    if (!dialog.open || !dialog.isConnected || !control.checked || busy) return;
+    dialog.close();
+    if (document.hidden || electronicView !== view || activeOrder !== detailOrderId ||
+        draft !== bill || frozen !== billFingerprint() || !canCloudPrint()) return;
+    proceed();
+  }, '', { disabled: true });
+  control.addEventListener('change', () => { send.disabled = !control.checked; });
+  const dialog = h('dialog', { class: 'cloud-dialog', 'aria-label': title },
+    h('h2', {}, title), h('p', {}, context),
+    printing ? h('div', { class: 'cloud-stock' }, h('strong', {}, '合成试印 · 仅打印 1 份'),
+      h('p', {}, 'Canon iP110 series · USB1'),
+      h('p', {}, '130×190mm 预印纸，右侧 19cm 长边先入。')) : null,
+    h('label', { class: 'check-label' }, control, check),
+    h('div', { class: 'cloud-buttons' }, button('取消', () => dialog.close(), 'secondary'), send));
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  main.append(dialog);
+  dialog.showModal();
+  return () => {
+    control.checked = false;
+    send.disabled = true;
+    if (dialog.open) dialog.close();
+    dialog.remove();
+  };
+}
+function retryCloud() { showMessage('普通打印已暂停，请只查看原记录。', true); }
+// W49D: separate one-shot sample. Neither sale mutation nor a reprint.
+const offsetTrialId = 'W49C-USB1-IP110-OFFSET-02';
+const offsetNotes = Object.freeze({
+  READY: '上次校准未发送。本次先查打印机，检查通过后再确认试印。',
+  CHECKING: '正在核对打印条件。请只刷新原单，不要重发。',
+  BLOCKED: '检查未通过，样张没有发送到云盒。本次试印已结束，请勿重打。',
+  SUBMITTING: '校准样张正在提交。请只刷新原单，不要重发。',
+  ACCEPTED: '厂商已受理校准样张。是否出纸、文字是否对齐，请以实际纸面为准。',
+  UNKNOWN: '校准结果待核。请只刷新原单并查看实纸，不要重发或补打。',
+  REJECTED: '厂商未受理校准样张。已停止试印，不会自动重发。',
+  LOCKED: '本次校准已锁定。请只查看原单和实纸，不要补打。'
+});
+// A one-bit stop flag survives reload. No payload, operation ID or token is cached.
+const offsetStops = new Set();
+const offsetFailedChecks = new WeakSet();
+const offsetCheckFailures = new WeakMap();
+const offsetStopKey = id => 'yunjoo.offset.stop.' + offsetTrialId + '.' + id;
+function offsetStopped(id) {
+  if (offsetStops.has(id)) return true;
+  try { return sessionStorage.getItem(offsetStopKey(id)) === '1'; }
+  catch { return true; }
+}
+function stopOffset(id) {
+  offsetStops.add(id);
+  sessionStorage.setItem(offsetStopKey(id), '1');
+}
+function offsetMatches(value, expected) {
+  const uuid = x => typeof x === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(x);
+  return value?.id === offsetTrialId && value.revision === 1 && Object.keys(value).length === 5 &&
+    uuid(value.orderId) && uuid(value.attemptId) && value.orderId === expected.orderId &&
+    value.attemptId === expected.attemptId && typeof value.state === 'string' && Object.hasOwn(offsetNotes, value.state);
+}
+function validOffsetBinding(boot, trial) {
+  const scope = recognitionTrialScope();
+  if (!scope || !boot || !canCloudPrint(boot) || boot.mode !== 'FIRST_DEVICE_TEST' ||
+      boot.workflow !== 'APP_DIRECT' || boot.appIntegratedTrial || boot.appPaperPreview ||
+      boot.appElectronicReview !== true || boot.appRecognitionReview?.supported !== true ||
+      boot.appRecognitionReview.scope !== 'TEST_ONLY' ||
+      boot.appRecognitionTrial?.workspaceId !== scope.workspaceId ||
+      boot.appRecognitionTrial?.cloudInstanceId !== scope.cloudInstanceId ||
+      typeof boot.csrfToken !== 'string' || !/^[a-f0-9]{64}$/.test(boot.csrfToken) ||
+      !offsetMatches(boot.appOffsetTrial, trial) || !Array.isArray(boot.orders)) return false;
+  const order = byId(boot.orders, trial.orderId);
+  return cloudOrder(order) && order.mode === 'ELECTRONIC' && order.revision === 1 &&
+    order.totals?.receivableCents === 840 && lastCloudAttempt(order, boot)?.id === trial.attemptId;
+}
+function offsetVisible(id) {
+  return !document.hidden && document.visibilityState === 'visible' && route === 'orders' && detailOrderId === id;
+}
+async function sendOffsetOnce(trial, original, permission) {
+  if (!permission?.valid()) return;
+  const { orderId, attemptId } = trial;
+  const view = electronicView;
+  const generation = bootstrapGeneration;
+  const current = () => data === original && view === electronicView && generation === bootstrapGeneration &&
+    offsetVisible(orderId) && !pending && validOffsetBinding(data, trial) && data.appOffsetTrial.state === 'READY';
+  if (busy || offsetStopped(orderId) || offsetFailedChecks.has(original) || !current()) return;
+  busy = true;
+  setMutationDisabled(true);
+  clearMessage();
+  const sameOrigin = { mode: 'same-origin', redirect: 'error', cache: 'no-store' };
+  let sent = false;
+  try {
+    const fresh = await request('/api/bootstrap', sameOrigin);
+    if (!current() || !validOffsetBinding(fresh, trial) || fresh.csrfToken !== original.csrfToken ||
+        fresh.appOffsetTrial.state !== 'READY' || offsetStopped(orderId)) {
+      offsetFailedChecks.add(original);
+      return;
+    }
+    const printCommand = { action: 'CALIBRATE_ONCE', trialId: offsetTrialId, orderId,
+      expectedRevision: 1, attemptId, operationId: operationId(), cloudConsent: 'TEST_OFFSET_ONCE' };
+    if (!permission.valid()) return;
+    permission.finish();
+    stopOffset(orderId);
+    sent = true;
+    const reply = await request('/api/app/sales', { ...sameOrigin, method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': fresh.csrfToken },
+      body: JSON.stringify({ printCommand }) });
+    if (current() && offsetMatches(reply, trial) && reply.state !== 'READY') {
+      data.appOffsetTrial = reply;
+    }
+  } catch (error) {
+    if (sent && current() && error?.known && error.status===409 &&
+        ['OFFSET_CHECK_REQUIRED','OFFSET_NOT_SENT'].includes(error.code)) {
+      try {
+        sessionStorage.removeItem(offsetStopKey(orderId));
+        offsetStops.delete(orderId);
+      } catch { /* Retain the stop flag if session storage is unavailable. */ }
+      const why=error.code==='OFFSET_CHECK_REQUIRED' ? '就绪检查已失效。' :
+        (typeof error.checkReason==='string' && Object.hasOwn(checkHints,error.checkReason) &&
+          error.checkReason!=='READY' ? checkHints[error.checkReason] : '未能确认打印机就绪。');
+      offsetCheckFailures.set(original,'复查未通过，样张没有发送。'+why);
+    }
+    if (!sent) offsetFailedChecks.add(original);
+    // Once sent, even an incomplete response leaves the stop flag in force.
+  } finally {
+    busy = false;
+    setMutationDisabled(false);
+    if (route === 'orders' && detailOrderId === orderId) render();
+  }
+}
+function renderOffsetTrial(order) {
+  const original = data;
+  const trial = original.appOffsetTrial;
+  const held = offsetStopped(order.id);
+  if (trial?.orderId !== order.id && !held) return null;
+  const valid = trial?.orderId === order.id && validOffsetBinding(original, trial);
+  const state = valid ? trial.state : null;
+  const failed = offsetFailedChecks.has(original);
+  const ready = state === 'READY' && !failed && !held;
+  const note = ready && offsetCheckFailures.has(original)
+    ? offsetCheckFailures.get(original) : !valid || failed ? '当前授权或原单未核实。请只刷新原单，不要补打。'
+    : held && state === 'READY' ? offsetNotes.UNKNOWN : offsetNotes[state];
+  const refreshOnly = () => {
+    if (!busy && offsetVisible(order.id)) document.querySelector('#refresh-button').click();
+  };
+  const showCheck = permission => {
+    if (!ready || busy || pending || data !== original || !offsetVisible(order.id) || offsetStopped(order.id)) return;
+    const frozen = { ...trial };
+    return cloudDialog({ title: '确认校准试印', printing: true,
+      context: order.customerName + ' · 原单 ¥8.40。独立校准样张仅此一次，不计销。无回执只查原单，不要重发。',
+      check: '已按方向装纸，白灯常亮、无警告、无人使用，确认只试印 1 份校准样张',
+      label: '确认试印 1 份', proceed: () => sendOffsetOnce(frozen, original, permission) });
+  };
+  const panel = h('section', { class: 'cloud-print', 'aria-label': '原单校准样张' },
+    h('strong', {}, '校准样张 · 原单不重复计销'), h('p', { role: 'status' }, note),
+    h('div', { class: 'cloud-buttons' }, button('只读刷新原单',refreshOnly,'secondary',{'data-mutation':''})));
+  if (ready) renderReadySteps(order,panel,showCheck);
+  return panel;
+}
+
+// W49E local rehearsal. The calibration receipt and ordinary queue are independent.
+// The only navigation handoff uses the verified order id, never a price or a name.
+const trialLabels = Object.freeze({
+  READY: '校准复测 · 请先检查',
+  CHECKING: '校准样张 · 正在检查',
+  SUBMITTING: '校准样张 · 提交中',
+  ACCEPTED: '校准样张 · 已受理，待看纸',
+  BLOCKED: '校准样张 · 未发送',
+  UNKNOWN: '校准样张 · 结果待核对',
+  REJECTED: '校准样张 · 未受理',
+  LOCKED: '校准样张 · 已锁定'
+});
+
+function trialKnown() {
+  const trial = data?.appOffsetTrial;
+  return Boolean(trial && validOffsetBinding(data, trial));
+}
+function trialSummary() {
+  if (!trialKnown()) return '校准状态暂时无法核对。普通打印和补打已暂停。';
+  const target = byId(data.orders, data.appOffsetTrial.orderId);
+  return '8.40 元原单' + trialLabels[trialState(target)] + '。普通打印暂停。';
+}
+
+function trialState(order) {
+  const trial = data?.appOffsetTrial;
+  if (trial?.orderId !== order.id) return null;
+  if (!validOffsetBinding(data, trial) || !Object.hasOwn(trialLabels, trial.state)) return 'LOCKED';
+  if (trial.state === 'READY') {
+    if (offsetStopped(order.id)) return 'UNKNOWN';
+    if (offsetFailedChecks.has(data)) return 'LOCKED';
+  }
+  return trial.state;
+}
+
+function openTrialCard() {
+  const boot = data;
+  const trial = boot?.appOffsetTrial;
+  if (!trial || !validOffsetBinding(boot, trial)) return null;
+  const target = byId(boot.orders, trial.orderId);
+  return button('查看 8.40 元校准单', () => {
+    if (busy || data !== boot || trial !== boot.appOffsetTrial || !validOffsetBinding(boot, trial)) return;
+    openOrder(target);
+  }, 'secondary full-width');
+}
+
+function regularStatus(order) {
+  const a = lastCloudAttempt(order);
+  if (!a) return '普通单 · 无打印记录';
+  if (!cloudReceipt(a, order.id, order.revision)) return '普通单 · 记录待核对';
+  if (a.status === 'SPOOLER_ACCEPTED') return '普通单 · 历史队列已受理';
+  return '普通单 · ' + printStatusText(a.status);
+}
+
+function renderCloudPrint(order) {
+  if (!canCloudPrint() || !cloudOrder(order)) return null;
+  if (!trialKnown()) {
+    return h('section', { class: 'cloud-print', 'aria-label': '打印记录待核对' },
+      h('strong', {}, '校准状态暂时无法核对'),
+      h('p', { role: 'status' }, '请刷新原单。普通打印和补打已暂停。'));
+  }
+  const panel = data.appOffsetTrial?.orderId === order.id ? renderOffsetTrial(order) : null;
+  if (panel) {
+    // Explicitly name the two different receipts. Never present a past acceptance
+    // as confirmation that the current sample reached the printer.
+    panel.querySelector('strong').textContent = trialLabels[trialState(order)] || trialLabels.LOCKED;
+    panel.append(h('p', { class: 'helper' }, '原单打印记录单独保留。上次补打的受理记录只对应旧稿。'));
+    return panel;
+  }
+  return h('section', { class: 'cloud-print', 'aria-label': '普通订单打印记录' },
+    h('strong', {}, regularStatus(order)),
+    h('p', { role: 'status' }, '本单使用原版排版，不参与校准。普通打印和补打已暂停。'),
+    openTrialCard());
+}
+
+// The old app used the same pending key for two unrelated operations. Only
+// detach a validated print-only envelope. Never detach a sale, even PAPER.
+function archivedPrintRequest(item) {
+  if (!canCloudPrint() || item?.path !== cloudCommands ||
+      item.cloudWorkspace !== recognitionTrialScope()?.workspaceId ||
+      Object.keys(item).some(k => !['cloudWorkspace','path','payload','successMessage'].includes(k)) ||
+      ('successMessage' in item && typeof item.successMessage !== 'string')) return null;
+  const p = item.payload;
+  const uuid = x => typeof x === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(x);
+  if (!p || !['PRINT','REPRINT','QUERY','PAPER'].includes(p.action) ||
+      !uuid(p.operationId) || !uuid(p.orderId) || !Number.isSafeInteger(p.expectedRevision) ||
+      p.expectedRevision < 1 || !Array.isArray(data.orders)) return null;
+  const orders = data.orders.filter(o => o.id === p.orderId);
+  if (orders.length !== 1 || !cloudOrder(orders[0]) || orders[0].revision !== p.expectedRevision) return null;
+  const fields = ['action','operationId','orderId','expectedRevision'];
+  if (p.action !== 'PRINT') {
+    const found = data.printAttempts.filter(a => a.id === p.attemptId);
+    if (!uuid(p.attemptId) || found.length !== 1 || !cloudReceipt(found[0], p.orderId, p.expectedRevision)) return null;
+    fields.push('attemptId');
+  }
+  if (p.action === 'PRINT' || p.action === 'REPRINT') {
+    if (p.cloudConsent !== paperConsent) return null;
+    fields.push('cloudConsent');
+  }
+  if (p.action === 'PAPER') {
+    if (typeof p.printed !== 'boolean') return null;
+    fields.push('printed');
+    if (!p.printed) {
+      if (p.queueChecked !== true) return null;
+      fields.push('queueChecked');
+    }
+  }
+  if (Object.keys(p).length !== fields.length || !fields.every(k => Object.hasOwn(p,k))) return null;
+  return p;
+}
+
+// Keep the exact original bytes in this tab only. On a quota error, concurrent
+// change or conflicting archive, leave the original guard in place.
+let previousPrint = null;
+function separatePrintHistory() {
+  previousPrint = null;
+  if (!canCloudPrint() || !Array.isArray(data.orders)) return;
+  try {
+    const key = 'yunjoo.print-history.' + recognitionTrialScope().workspaceId;
+    const stored = sessionStorage.getItem(key);
+    if (stored !== null) previousPrint = archivedPrintRequest(JSON.parse(stored));
+    // An electronic save reloads this scope while still busy. Revalidate and
+    // show existing history, but never move an in-flight cache entry.
+    if (busy || !pending || !archivedPrintRequest(pending)) return;
+    const raw = sessionStorage.getItem('yunjoo.pending');
+    if (!raw || raw.length > 4096 || JSON.stringify(JSON.parse(raw)) !== JSON.stringify(pending) ||
+        (stored !== null && stored !== raw)) return;
+    if (stored === null) sessionStorage.setItem(key, raw);
+    if (sessionStorage.getItem(key) !== raw || sessionStorage.getItem('yunjoo.pending') !== raw) return;
+    sessionStorage.removeItem('yunjoo.pending');
+    if (sessionStorage.getItem('yunjoo.pending') !== null) return;
+    previousPrint = pending.payload;
+    pending = null;
+  } catch { /* Storage denied or unreadable. Never retry a print from this cache. */ }
+}
+
+// One check belongs to the panel that requested it. Discard the checkbox if
+// the phone leaves this view. A delayed timer must never extend the window.
+function offerCalibration({panel, check, note, confirm, current, boot}) {
+  const duration = 110000;
+  const until = performance.now() + duration;
+  const wallUntil = Date.now() + duration;
+  const view = electronicView;
+  const generation = bootstrapGeneration;
+  const prompt = panel.querySelector('p');
+  const title = panel.querySelector('strong');
+  const expired = '就绪检查已过期，尚未送印。请重新检查。';
+  let closeDialog, finished = false;
+
+  function finish() {
+    finished = true;
+    clearTimeout(timer);
+    window.removeEventListener('pagehide', expire);
+    document.removeEventListener('visibilitychange', onVisibility);
+    closeDialog?.();
+  }
+  function expire() {
+    if (finished) return;
+    finish();
+    if (!print.isConnected || data !== boot) return;
+    print.replaceWith(check);
+    // The initial request disabled this button, then it was off-DOM when
+    // the rest of the controls recovered. Reapply the current page policy.
+    setMutationDisabled(busy);
+    title.textContent = '校准复测 · 请先检查';
+    prompt.textContent = expired;
+    note.textContent = '只读取设备和队列状态，不派单，不计销。';
+    offsetCheckFailures.set(boot, expired);
+  }
+  function onVisibility() {
+    if (document.hidden) expire();
+  }
+  function valid() {
+    if (finished) return false;
+    if (!current() || pending || view !== electronicView || generation !== bootstrapGeneration ||
+        !print.isConnected || performance.now() >= until || Date.now() >= wallUntil) {
+      expire();
+      return false;
+    }
+    return true;
+  }
+  const print = button('校准试印 1 份', () => {
+    if (busy || !valid()) return;
+    const dismiss = confirm({valid, finish});
+    if (dismiss) closeDialog = dismiss;
+  }, 'full-width', {'data-mutation':''});
+  const timer = setTimeout(expire, duration);
+  window.addEventListener('pagehide', expire);
+  document.addEventListener('visibilitychange', onVisibility);
+  offsetCheckFailures.delete(boot);
+  title.textContent = '校准复测 · 等待确认';
+  prompt.textContent = '上次校准未发送。本次打印前还会复查。';
+  note.textContent = '打印机刚才空闲。尚未送印，请在 110 秒内核对纸张和方向并确认。';
+  check.replaceWith(print);
+}
+
+// No background, retry or cached permission. The phone can ask for one
+// diagnostic only while looking at the original consumed calibration.
+const checkHints=Object.freeze({
+  READY:'刚才检查时打印机空闲。没有发送样张，纸张尺寸和套打位置仍需实纸确认。',
+  TIMEOUT:'查询超时，未能确认状态。',OFF_NETWORK:'未能连接云打印服务。',BAD_HTTP:'云打印服务没有正常响应。',THROTTLED:'云打印查询频繁，请稍后检查。',BAD_FORMAT:'云打印返回内容无法核实。',DECLINED:'云打印服务未确认此次查询。',NO_STATUS:'云盒未返回可核实的状态数据。',
+  OFFLINE:'云盒离线。请核对电源和店内网络。', BUSY:'打印机或队列正在忙，请先等现有任务结束。',
+  NOT_READY:'打印机未就绪。请查看机身指示灯。', UNCONFIRMED:'USB1 尚未确认可用，请核对连接和占用。',
+  HISTORY_UNCLEAR:'未能确认已有任务全部结束。', DEVICE_MISMATCH:'云盒或固件与试点不符。',
+  WRONG_PRINTER:'USB1 打印机或驱动与佳能 iP110 不符。', USB_MISSING:'USB1 未识别到唯一打印机。',
+  ACCESS:'云盒接口权限暂时不可用。', DRIVER_UNVERIFIED:'驱动无法确认单份、单面和方向。',
+  JAM:'打印机报告卡纸。', COVER:'打印机报告机盖未合好。', PAPER:'打印机报告缺纸。',
+  INK:'打印机报告缺墨。', PAUSED:'打印机报告已暂停。',
+  FLAGS_UNCLEAR:'打印机状态标志不完整，无法确认空闲。', STATUS_UNCLEAR:'机身状态码未确认就绪。',
+  MESSAGE_UNCLEAR:'机身状态说明未确认就绪。', UNAVAILABLE:'暂时无法核实设备状态。'
+});
+const checkStages=Object.freeze({START:'连接',DEVICE:'云盒',USB1:'USB1',DRIVER:'驱动',HISTORY:'任务队列',STATUS:'打印机'});
+let lastManualCheck=0;
+function renderReadySteps(order, panel, confirm) {
+  const boot=data;
+  const trial=boot.appOffsetTrial;
+  if (boot.appUsbReadOnly!==true || !validOffsetBinding(boot,trial) ||
+      trial.state!=='READY' || trial.orderId!==order.id) return;
+  const note=h('p',{role:'status','aria-live':'polite'},'只读取设备和队列状态，不派单，不计销。');
+  const current=()=>data===boot && offsetVisible(order.id) && panel.isConnected &&
+    trial===data.appOffsetTrial && trial.state==='READY' && validOffsetBinding(data,trial);
+  const check=button('只查打印机状态',async()=>{
+    if (busy || pending || !current()) return;
+    if (lastManualCheck && performance.now()-lastManualCheck<30000) {
+      note.textContent='距上次检查不足 30 秒，没有重复查询。'; return;
+    }
+    busy=true;
+    setMutationDisabled(true);
+    note.textContent='正在检查云盒和打印机，不会送印…';
+    try {
+      const csrf=await currentElectronicCsrf();
+      if (!current() || pending || csrf!==boot.csrfToken) throw Error();
+      lastManualCheck=performance.now();
+      const result=await request('/api/app/sales',{
+        method:'POST',mode:'same-origin',redirect:'error',cache:'no-store',
+        headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
+        body:JSON.stringify({printCommand:{action:'CHECK_USB1',trialId:trial.id,
+          orderId:trial.orderId,attemptId:trial.attemptId,expectedRevision:1}})});
+      if (!current()) return;
+      if (result?.kind!=='USB1_CHECK_ONLY' || Object.keys(result).length!==4 ||
+          typeof result.stage!=='string' || typeof result.reason!=='string' ||
+          !Object.hasOwn(checkStages,result.stage) || !Object.hasOwn(checkHints,result.reason) ||
+          result.reads!==Object.keys(checkStages).indexOf(result.stage) ||
+          (result.reason==='READY' && (result.stage!=='STATUS' || result.reads!==5))) throw Error();
+      if (result.reason==='READY') {
+        offerCalibration({panel, check, note, confirm, current, boot});
+      } else note.textContent=checkStages[result.stage]+' · '+checkHints[result.reason]+' 本次未发送。';
+    } catch {
+      if (current()) note.textContent='本次无法核实状态，没有发起打印。请先刷新原单。';
+    } finally {
+      busy=false;
+      setMutationDisabled(false);
+      if (!current() && panel.isConnected) note.textContent='页面已变化，检查结果未采用。';
+    }
+  },'full-width',{'data-mutation':''});
+  const refresh=panel.querySelector('.cloud-buttons');
+  refresh.style.marginTop='10px';
+  refresh.before(check,note);
+}
+
+async function currentElectronicCsrf(cloud = null) {
+  const original = cloud && billFingerprint();
+  const before = recognitionTrialScope();
+  const epoch = electronicView;
+  const pageRoute = route;
+  const draft = bill;
+  const fail = () => { throw new Error('当前页面核验未通过，操作未发送。请在工作台刷新后重试。'); };
+  if (!canReviewElectronic() || !before || document.hidden) fail();
+  let boot;
+  try {
+    boot = await request('/api/bootstrap', { mode: 'same-origin', redirect: 'error', cache: 'no-store' });
+  } catch {
+    fail();
+  }
+  if (document.hidden || epoch !== electronicView || pageRoute !== route || draft !== bill ||
+      !canReviewElectronic() || recognitionTrialScope()?.workspaceId !== before.workspaceId ||
+      boot?.mode !== 'FIRST_DEVICE_TEST' || boot.workflow !== 'APP_DIRECT' ||
+      boot.appElectronicReview !== true || boot.appRecognitionReview?.supported !== true ||
+      boot.appRecognitionReview?.scope !== 'TEST_ONLY' || boot.appIntegratedTrial || boot.appPaperPreview ||
+      boot.customerCloud?.enabled !== false || boot.testWorkbench ||
+      boot.appRecognitionTrial?.cloudInstanceId !== before.cloudInstanceId ||
+      boot.appRecognitionTrial?.workspaceId !== before.workspaceId ||
+      typeof boot.csrfToken !== 'string' || !/^[a-f0-9]{64}$/.test(boot.csrfToken)) fail();
+  if (cloud && (original !== billFingerprint() || !checkCloudSession(boot, cloud))) fail();
+  return boot.csrfToken;
+}
+
 let route = 'home';
 let detailOrderId = null;
 let busy = false;
@@ -54,7 +597,47 @@ let loadingReviewJobId = null;
 const printQuery = { loaded: false, loading: false, error: null, generation: 0 };
 const diagnosticQuery = { result: null, loading: false, error: null, stale: false, generation: 0 };
 let pending = null;
-try { pending = JSON.parse(sessionStorage.getItem('yunjoo.pending') || 'null'); } catch { sessionStorage.removeItem('yunjoo.pending'); }
+try { pending = JSON.parse(sessionStorage.getItem('yunjoo.pending') || 'null'); } catch { pending = { unreadable: true }; }
+
+const trialDraftKey = 'yunjoo.integrated-trial-draft';
+function trialDraftScope() {
+  const scope = data?.appIntegratedTrial;
+  return data?.mode === 'FIRST_DEVICE_TEST' && !isCustomerCloud() && scope?.cloudInstanceId === 'synthetic-first-device'
+    && typeof scope.workspaceId === 'string' && /^first-device-[a-f0-9]{20}$/.test(scope.workspaceId) ? scope.workspaceId : null;
+}
+function clearTrialDraft() { try { sessionStorage.removeItem(trialDraftKey); } catch { /* Storage can be unavailable. */ } }
+function saveTrialDraft() {
+  if (!trialDraftScope() || route !== 'create' || !bill || pending || bill.correction || bill.sourceJobId) { clearTrialDraft(); return; }
+  const string = (value, max) => typeof value === 'string' ? value.slice(0, max) : '';
+  const draft = { scope: trialDraftScope(), type: bill.type, mode: bill.mode, customerId: string(bill.customerId, 200),
+    credit: string(bill.credit, 30), waiver: string(bill.waiver, 30), note: string(bill.note, 2000),
+    items: bill.items.slice(0, 100).map(row => ({ skuId: string(row.skuId, 200), unit: string(row.unit, 10), quantity: string(row.quantity, 30),
+      price: string(row.price, 30), manualPrice: row.manualPrice === true, zeroConfirmed: row.zeroConfirmed === true })) };
+  try { sessionStorage.setItem(trialDraftKey, JSON.stringify(draft)); } catch { /* Keep the live form if storage is full. */ }
+}
+async function restoreTrialDraft() {
+  if (pending || route !== 'create' || bill || !trialDraftScope()) { clearTrialDraft(); return; }
+  let draft;
+  try { const raw = sessionStorage.getItem(trialDraftKey); if (!raw || raw.length > 100000) { clearTrialDraft(); return; } draft = JSON.parse(raw); } catch { clearTrialDraft(); return; }
+  clearTrialDraft();
+  const str = (v, max) => typeof v === 'string' && v.length <= max;
+  if (draft?.scope !== trialDraftScope() || !['SALE', 'RETURN'].includes(draft.type) || !['ELECTRONIC', 'PAPER'].includes(draft.mode)
+    || !str(draft.customerId, 200) || !str(draft.note, 2000) || !str(draft.credit, 30) || !str(draft.waiver, 30)
+    || !Array.isArray(draft.items) || !draft.items.length || draft.items.length > 100
+    || !draft.items.every(row => row && str(row.skuId, 200) && str(row.unit, 10) && str(row.quantity, 30) && str(row.price, 30))) return;
+  const restored = newBill();
+  Object.assign(restored, { type: draft.type, mode: draft.type === 'RETURN' ? 'ELECTRONIC' : draft.mode, customerId: byId(data.customers, draft.customerId)?.id ?? '',
+    note: draft.note, credit: draft.credit, waiver: draft.waiver,
+    items: draft.items.map(row => ({ key: operationId(), skuId: byId(data.products, row.skuId)?.id ?? '', unit: row.unit, quantity: row.quantity, price: row.price,
+      manualPrice: draft.type === 'SALE' && row.manualPrice === true, zeroConfirmed: draft.type === 'SALE' && row.zeroConfirmed === true,
+      quote: null, quoteLoading: true, packagingConfirmed: false })) });
+  bill = restored;
+  await Promise.all(restored.items.map(row => quoteBillLine(row, restored.type === 'RETURN' || !row.manualPrice)));
+  if (bill !== restored || pending || route !== 'create') return;
+  restored.items.forEach(row => { row.quoteLoading = false; });
+  saveTrialDraft();
+  showMessage('已恢复本标签页试点草稿，请重新核对当前价格和可退数量。录音及识别纠错关联未保留，需要重新录制或识别并采用；未自动提交。');
+}
 
 function h(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -101,7 +684,7 @@ function showMessage(text, error = false) {
 }
 function clearMessage() { document.querySelector('#message').hidden = true; }
 function directSubmissionMessage(submission) {
-  if (isTestWorkbench()) return ({ ELECTRONIC_SAVED: '测试电子单已保存，仅计入本测试空间，不写云成交。', PRINT_PREPARED: '测试单已保存，测试PDF与任务已准备；不会提交真实设备或打印机。', PRINT_PREPARATION_FAILED: '测试单已保存，测试PDF待准备；请在本单继续准备，不要重复开单。', ORDER_CHANGED: '测试单已更正，请核对当前版本；没有自动准备更正版本的任务。' })[submission?.status] ?? '请核对测试单与本地测试任务。';
+  if (testPdfOnly()) return ({ ELECTRONIC_SAVED: '测试电子单已保存，仅计入本测试空间，不写云成交。', PRINT_PREPARED: '测试单已保存，测试PDF与任务已准备；不会提交真实设备或打印机。', PRINT_PREPARATION_FAILED: '测试单已保存，测试PDF待准备；请在本单继续准备，不要重复开单。', ORDER_CHANGED: '测试单已更正，请核对当前版本；没有自动准备更正版本的任务。' })[submission?.status] ?? '请核对测试单与本地测试任务。';
   if (submission?.status === 'PRINT_PREPARED' && typeof submission.message === 'string' && submission.message.trim()) return submission.message;
   return ({
     ELECTRONIC_SAVED: '电子单已保存，已计销一次；不会自动打印。',
@@ -111,6 +694,7 @@ function directSubmissionMessage(submission) {
   })[submission?.status] ?? '销售结果已返回，请核对本单详情。';
 }
 function directSubmissionAttention(submission) {
+  if (isPaperPreview() && submission?.status === 'PRINT_PREPARED' && submission.code === 'CALIBRATION_REQUIRED') return false;
   return ['PRINT_PREPARATION_FAILED', 'ORDER_CHANGED'].includes(submission?.status) ||
     ['CALIBRATION_REQUIRED', 'PRINT_UNCERTAIN', 'PRINT_PAPER_NOT_PRINTED', 'PRINT_FAILED_BEFORE_SPOOL', 'PRINT_SUBMIT_INTENT'].includes(submission?.code);
 }
@@ -119,6 +703,7 @@ function validAppRecognitionRef(value) {
     ['id', 'version'].every(key => Object.hasOwn(value, key) && typeof value[key] === 'string' && value[key].trim().length > 0);
 }
 function validDirectSaleResult(order, input) {
+  if (isPaperPreview() && order?.testOnly !== true) return false;
   if (isTestWorkbench() && (order?.testOnly !== true || order.testWorkspaceId !== data.testWorkbench.workspaceId || order.sourceCloudInstanceId !== data.testWorkbench.cloudInstanceId)) return false;
   const requestedRecognition = Object.hasOwn(input ?? {}, 'appRecognition');
   if (requestedRecognition !== Object.hasOwn(order ?? {}, 'appRecognition') || requestedRecognition &&
@@ -157,7 +742,25 @@ function persistPending(value) {
 }
 function renderPending() {
   const banner = document.querySelector('#pending-banner'); banner.replaceChildren(); banner.hidden = !pending;
-  if (!pending) return;
+  if (!pending) {
+    if (previousPrint && canCloudPrint()) {
+      banner.hidden = false;
+      const kind = {PRINT:'打印',REPRINT:'补打',QUERY:'查询',PAPER:'验纸'}[previousPrint.action];
+      banner.append(h('details', {}, h('summary', {}, '旧' + kind + '请求已保留，不会再次提交。'),
+        h('div', {}, '可继续开电子单。请在原订单核对打印记录。编号末八位 ' + previousPrint.operationId.slice(-8))));
+    }
+    return;
+  }
+  if (pending.unreadable || typeof pending.path !== 'string') {
+    banner.append('上次提交记录暂时无法读取。请先核对订单，不要重复开单。');
+    return;
+  }
+  if (cloudRequest(pending)) {
+    banner.append(pending.path === '/api/app/sales'
+      ? '原纸质开单结果待核对。为防重复计销，已保留原请求，不会再次提交。'
+      : '旧打印请求尚未核实。已保留原记录，不会再次提交。');
+    return;
+  }
   const sourceRequest = pending.path?.startsWith('/api/source-pairing/');
   const customerRequest = cloudCustomers.isMutation(pending);
   const explanation = pending.path === '/api/source-pairing/issue'
@@ -167,14 +770,17 @@ function renderPending() {
 }
 async function request(path, options = {}) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20000);
+  const timer = setTimeout(() => controller.abort(),
+    path==='/api/app/sales' && options.body?.includes?.('"CALIBRATE_ONCE"') ? 35000 : 20000);
   try {
     const response = await fetch(path, { credentials: 'same-origin', ...options, signal: controller.signal });
     let result;
     try { result = await response.json(); } catch { const error = new Error('服务暂未返回可核对的结果，请重试原请求。'); error.unknown = true; throw error; }
     if (!response.ok || result.ok !== true) {
       const error = new Error(result.error?.message || '操作未完成，请重新核对。');
-      error.code = result.error?.code; error.known = result.ok === false; error.status = response.status; throw error;
+      error.code = result.error?.code;
+      if (error.code==='OFFSET_NOT_SENT') error.checkReason=result.error?.details?.reason;
+      error.known = result.ok === false; error.status = response.status; throw error;
     }
     return result.data;
   } catch (error) {
@@ -198,7 +804,9 @@ async function refresh(renderPage = true) {
     route = availableRoutes()[requested] ? requested : 'home';
     if (location.hash !== `#${route}`) history.replaceState(null, '', `#${route}`);
   }
-  document.querySelector('#environment-note').textContent = isTestWorkbench() ? '真实客户测试工作台 · 订单/价格/包装仅存本测试空间；云客户维护仍写云库，纸质仅准备' : isCustomerCloud() ? '客户模块测试 · 当前窗口只查询和保存云客户资料；开单、订单和打印请使用原业务窗口' : '本地开发版 · 合成样例数据，设备尚未接入';
+  document.querySelector('#environment-note').textContent = canCloudPrint() ? '合成试点 · 校准样张单独记录' : canReviewElectronic() ? '合成试点 · 核对后保存电子单' : recognitionTrialScope() ? '合成试点 · 文字和语音候选' : isElectronicOnlyPhone() ? '合成试点 · 手工电子开单' : data.appIntegratedTrial ? '手机整版联调 · 合成数据 · 仅生成测试PDF' : isPaperPreview() ? '纸质开单演练 · 合成数据 · 仅生成测试PDF' : isTestWorkbench() ? '真实客户测试工作台 · 订单/价格/包装仅存本测试空间；云客户维护仍写云库，纸质仅准备' : isCustomerCloud() ? '客户模块测试 · 当前窗口只查询和保存云客户资料；开单、订单和打印请使用原业务窗口' : '本地开发版 · 合成样例数据，设备尚未接入';
+  separatePrintHistory();
+  if (firstLoad) await restoreTrialDraft();
   if (renderPage && (firstLoad || route === requestedRoute)) {
     if (route === 'home') { statsQuery.result = null; statsQuery.error = null; statsQuery.loading = false; statsQuery.generation += 1; }
     if (route === 'orders' && !detailOrderId) { orderQuery.rows = null; orderQuery.error = null; orderQuery.loading = false; orderQuery.generation += 1; }
@@ -210,19 +818,43 @@ async function refresh(renderPage = true) {
 async function mutate(path, payload, successMessage) {
   if (busy) return null;
   if (pending) { showMessage('上一笔提交结果还未确认，请先点击“查询 / 重试原请求”。', true); return null; }
+  if (cloudRequest({ path, payload })) return null;
   persistPending({ path, payload: structuredClone(payload), successMessage });
-  return sendPending();
+  return sendPending(true);
 }
-async function retryPending() { if (!busy && pending) await sendPending(); }
-async function sendPending() {
-  if (!pending || busy) return null;
+async function retryPending() {
+  if (!busy && pending) return cloudRequest(pending) ? retryCloud(pending) : sendPending();
+}
+async function sendPending(firstSend = false) {
+  if (!pending || busy || pending.unreadable || cloudRequest(pending)) return null;
   busy = true; setMutationDisabled(true); renderPending(); clearMessage();
   const attempt = pending;
   const sourceRequest = attempt.path.startsWith('/api/source-pairing/');
   const customerRequest = cloudCustomers.isMutation(attempt);
   const workbenchRequest = testWorkbench.isMutation(attempt);
   try {
-    const result = await request(attempt.path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': data.csrfToken }, body: JSON.stringify(attempt.payload) });
+    let token = data.csrfToken;
+    const cloud = cloudRequest(attempt);
+    if (cloud || canReviewElectronic() && attempt.path === '/api/app/sales') {
+      try {
+        token = await currentElectronicCsrf(cloud ? attempt : null);
+      } catch (error) {
+        if (cloud && (firstSend || error.cloudChanged)) {
+          persistPending(null);
+          showMessage(error.cloudChanged ? error.message : '当前页面或试点权限未能核验，本次未发送。请刷新原单后核对。', true);
+          return null;
+        }
+        showMessage('未能核验当前页面，本次没有提交。原请求已保留，请刷新后用「查询 / 重试原请求」。', true);
+        return null;
+      }
+      if (attempt !== pending || !busy) return null;
+    }
+    const command = cloud && attempt.path === cloudCommands;
+    if (command && attempt.payload.action === 'QUERY') localQueries.set(attempt.payload.attemptId, performance.now() + 10000);
+    const result = await request(command ? '/api/app/sales' : attempt.path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': token }, body: JSON.stringify(command ? { printCommand: attempt.payload } : attempt.payload) });
+    if (cloud && attempt.path === cloudCommands && !validCloudResult(attempt.payload, result)) {
+      throw new Error('打印结果尚不能核对。');
+    }
     if (attempt.path === '/api/app/sales' && !validDirectSaleResult(result, attempt.payload)) {
       const error = new Error('开单结果尚不能完整核对，请重试原请求。'); error.unknown = true; throw error;
     }
@@ -247,6 +879,9 @@ async function sendPending() {
       if (result.product) data.products = [...data.products.filter(product => product.id !== result.product.id), result.product];
     }
     if (!customerRequest && (result?.type === 'SALE' || result?.type === 'RETURN')) {
+      if (cloud && cloudReceipt(result.cloudAttempt, result.id, result.revision)) {
+        data.printAttempts = [...data.printAttempts.filter(a => a.id !== result.cloudAttempt.id), result.cloudAttempt];
+      }
       if (result.directSubmission) directSubmissionResults.set(result.id, { revision: result.revision, ...result.directSubmission });
       data.orders = [...data.orders.filter(order => order.id !== result.id), result];
       bill = null; navigate('orders', { detailId: result.id, replace: true, clear: false, renderPage: false });
@@ -279,8 +914,13 @@ async function sendPending() {
     if (!sourceRequest || route === 'sources') {
       const submission = result?.directSubmission;
       const partial = customerOutcome ? customerOutcome.attention : workbenchOutcome ? workbenchOutcome.attention : directSubmissionAttention(submission);
-      const savedMessage = customerOutcome?.message || workbenchOutcome?.message || (submission ? directSubmissionMessage(submission) : testLabel(attempt.successMessage || '已保存。'));
-      render(); showMessage(`${savedMessage}${refreshFailed ? ' 汇总数据暂未刷新，请稍后点击右上角刷新。' : ''}`, partial);
+      const savedMessage = cloud && attempt.path === cloudCommands ? result.message :
+        cloud && submission?.status === 'PRINT_PREPARATION_FAILED' ? '销售已保存。打印待准备，请在本单处理，不要重复开单。' :
+        customerOutcome?.message || workbenchOutcome?.message || (submission ? directSubmissionMessage(submission) : testLabel(attempt.successMessage || '已保存。'));
+      render();
+      if (cloud && attempt.path === cloudCommands && !cloudTarget(attempt)) return result;
+      if (isElectronicOnlyPhone() && route === 'orders' && detailOrderId === result?.id && submission) window.scrollTo({ top: 0 });
+      showMessage(`${savedMessage}${refreshFailed ? ' 汇总数据暂未刷新，请稍后点击右上角刷新。' : ''}`, partial);
     }
     return result;
   } catch (error) {
@@ -295,17 +935,20 @@ async function sendPending() {
       if (sourceRequest) await sourcePairing.onMutationFailure(attempt, error);
       if (customerRequest) cloudCustomers.onMutationFailure(attempt, error);
       if (!sourceRequest || route === 'sources') showMessage(error.message, true);
-      if (['PRICE_VERSION_CONFLICT', 'RETURN_PRICE_VERSION_CONFLICT', 'ORDER_VERSION_CONFLICT', 'RETURN_OVER_LIMIT'].includes(error.code)) {
+      if (['PRICE_VERSION_CONFLICT', 'RETURN_PRICE_VERSION_CONFLICT', 'ORDER_VERSION_CONFLICT', 'RETURN_OVER_LIMIT', 'RETURN_CUSTOMER_OVER_LIMIT', 'RETURN_QUANTITY_HISTORY_UNVERIFIABLE'].includes(error.code)) {
+        if (bill?.type === 'RETURN') showMessage(`${error.message} 客户、商品和数量已保留；正在重读历史价与累计可退数量，请重新核对后提交。`, true);
         if (bill) bill.checked = false;
         if (bill?.type === 'SALE' || bill?.type === 'RETURN') await Promise.all(bill.items.map(row => {
-          if (bill.type === 'RETURN') invalidateBillQuote(row);
+          if (bill.type === 'RETURN') invalidateBillQuote(row, false);
           return quoteBillLine(row, bill.type === 'RETURN' || (!row.manualPrice && !bill.correction));
         }));
         if (priceEditor) await loadPrice();
       }
     } else if (!sourceRequest || route === 'sources') showMessage('网络中断或响应未知。这笔操作已保留，请用上方按钮重试原请求。', true);
     return null;
-  } finally { busy = false; setMutationDisabled(false); if (!sourceRequest || route === 'sources') render(); renderPending(); }
+  } finally {
+    if (cloudRequest(attempt) && (cloudTarget(attempt) || pending === attempt)) window.scrollTo({ top: 0 });
+    busy = false; setMutationDisabled(false); if (!sourceRequest || route === 'sources') render(); renderPending(); }
 }
 function setMutationDisabled(value) {
   document.querySelectorAll('[data-mutation], [data-mutation-retry]').forEach(node => {
@@ -348,13 +991,15 @@ function renderNavigation() {
 }
 function availableRoutes() {
   return Object.fromEntries(Object.entries({ ...paths, ...(presentation?.routes ?? {}) }).filter(([key]) =>
-    isCustomerOnlyScope() ? ['home', 'prices', 'mine'].includes(key) : isLegacyWorkflow() || !['pending', 'sources'].includes(key)));
+    isElectronicOnlyPhone() ? ['home', 'create', 'orders', 'mine', 'prices'].includes(key) : isCustomerOnlyScope() ? ['home', 'prices', 'mine'].includes(key) : isLegacyWorkflow() || !['pending', 'sources'].includes(key)));
 }
 function navigate(key, { detailId = null, replace = false, clear = true, renderPage = true } = {}) {
   if (!availableRoutes()[key]) return;
+  if (key !== 'create') clearTrialDraft();
   if (route === 'diagnostics' && key !== route && diagnosticQuery.result) diagnosticQuery.stale = true;
   if (route === 'pending' && key !== route) intakeStatus.markStale();
   if (key !== 'pending' && loadingReviewJobId) { reviewGeneration += 1; loadingReviewJobId = null; }
+  electronicView++;
   route = key; detailOrderId = detailId;
   const hash = `#${key}`;
   if (location.hash !== hash || replace) history[replace ? 'replaceState' : 'pushState'](null, '', hash);
@@ -371,13 +1016,15 @@ function render() {
   if (isTestWorkbench()) screen.prepend(testWorkbench.banner());
   presentation?.decorate?.(route, screen, ui);
   main.replaceChildren(screen);
+  renderPending();
   setMutationDisabled(busy);
 }
 function newBill() {
-  return { type: 'SALE', mode: 'ELECTRONIC', customerId: isTestWorkbench() ? '' : data.customers[0]?.id ?? '', items: [], checked: false, credit: '0', waiver: '0', note: '', correction: null, sourceJobId: null, candidateVersion: null, candidateIssues: [], originalMessages: [], appRecognition: null };
+  clearTrialDraft();
+  return { type: 'SALE', mode: 'ELECTRONIC', customerId: isTestWorkbench() || canReviewElectronic() ? '' : data.customers[0]?.id ?? '', items: [], checked: false, credit: '0', waiver: '0', note: '', correction: null, sourceJobId: null, candidateVersion: null, candidateIssues: [], originalMessages: [], appRecognition: null };
 }
 function beginSale() { if (isCustomerOnlyScope()) { showMessage('当前窗口只处理云客户资料，请在原业务窗口开单。', true); navigate('prices', { clear: false }); return; } if (pending || busy) { showMessage('请先核对原提交结果，当前填写保留。', true); return; } reviewGeneration += 1; loadingReviewJobId = null; bill = newBill(); addBillLine(); navigate('create'); }
-function beginReturn(customerId = '') { if (isCustomerOnlyScope()) { showMessage('当前窗口只处理云客户资料，请在原业务窗口处理退货。', true); navigate('prices', { clear: false }); return; } if (pending || busy) { showMessage('请先核对原提交结果，当前填写保留。', true); return; } reviewGeneration += 1; loadingReviewJobId = null; bill = newBill(); bill.type = 'RETURN'; bill.customerId = byId(data.customers, customerId)?.id ?? ''; addBillLine(); navigate('create'); }
+function beginReturn(customerId = '') { if (isElectronicOnlyPhone()) return; if (isCustomerOnlyScope()) { showMessage('当前窗口只处理云客户资料，请在原业务窗口处理退货。', true); navigate('prices', { clear: false }); return; } if (pending || busy) { showMessage('请先核对原提交结果，当前填写保留。', true); return; } reviewGeneration += 1; loadingReviewJobId = null; bill = newBill(); bill.type = 'RETURN'; bill.customerId = byId(data.customers, customerId)?.id ?? ''; addBillLine(); navigate('create'); }
 function beginTestSale(cloudCustomerId) {
   if (!isTestWorkbench() || pending || busy) { showMessage('当前不能切换测试开单，请先核对原请求。', true); return; }
   const customer = data.customers.find(row => row.cloudCustomerId === cloudCustomerId);
@@ -392,7 +1039,8 @@ function billFingerprint() {
       price: row.price, manualPrice: row.manualPrice, zeroConfirmed: row.zeroConfirmed, packagingConfirmed: row.packagingConfirmed })) });
 }
 function clearAppRecognition(expectedBill = bill) {
-  if (!expectedBill || expectedBill !== bill) return false;
+  if (!expectedBill || expectedBill !== bill || (isElectronicOnlyPhone() && !canReviewElectronic())) return false;
+  if (canReviewElectronic() && bill.checked) resetCheck();
   bill.appRecognition = null;
   return true;
 }
@@ -400,13 +1048,17 @@ function validAppRecognition(candidate) {
   const string = value => typeof value === 'string' && value.trim().length > 0;
   const strings = value => Array.isArray(value) && value.length <= 100 && value.every(item => typeof item === 'string');
   const keys = (value, allowed) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => allowed.includes(key));
-  if (!isTestWorkbench() || !keys(candidate, ['id', 'operationId', 'inputType', 'inputSha256', 'version', 'transcript', 'customerId', 'customerText', 'customerCandidates', 'items', 'issues', 'model', 'createdAt', 'testOnly', 'testWorkspaceId', 'sourceCloudInstanceId']) ||
-    candidate.testOnly !== true || candidate.testWorkspaceId !== data.testWorkbench.workspaceId || candidate.sourceCloudInstanceId !== data.testWorkbench.cloudInstanceId ||
+  const validModel = model => keys(model, ['device', 'text', 'asr']) &&
+    (model.device === 'JETSON' && string(model.text) && (candidate.inputType !== 'VOICE' || string(model.asr)) && (model.asr === undefined || string(model.asr)) ||
+      model.device === 'CLOUD' && model.text === 'billing-rules-v1' && (candidate.inputType === 'VOICE' ? model.asr === 'fun-asr-flash-2026-06-15' : model.asr === undefined));
+  const scope = isTestWorkbench() ? data.testWorkbench : data.mode === 'FIRST_DEVICE_TEST' ? (recognitionTrialScope() ?? data.appIntegratedTrial) : null;
+  if (!scope || !keys(candidate, ['id', 'operationId', 'inputType', 'inputSha256', 'version', 'transcript', 'customerId', 'customerText', 'customerCandidates', 'items', 'issues', 'model', 'createdAt', 'testOnly', 'testWorkspaceId', 'sourceCloudInstanceId']) ||
+    candidate.testOnly !== true || candidate.testWorkspaceId !== scope.workspaceId || candidate.sourceCloudInstanceId !== scope.cloudInstanceId ||
     !['id', 'operationId', 'version', 'transcript'].every(key => string(candidate[key])) || !['TEXT', 'VOICE'].includes(candidate.inputType) || !/^[a-f0-9]{64}$/.test(candidate.inputSha256) ||
     typeof candidate.createdAt !== 'string' || !Number.isFinite(Date.parse(candidate.createdAt)) || !strings(candidate.issues) ||
     !(candidate.customerText === null || typeof candidate.customerText === 'string') || !(candidate.customerId === null || byId(data.customers, candidate.customerId)) ||
     !Array.isArray(candidate.customerCandidates) || candidate.customerCandidates.length > 100 || !candidate.customerCandidates.every(row => keys(row, ['id', 'name']) && string(row.name) && byId(data.customers, row.id)) ||
-    !keys(candidate.model, ['device', 'text', 'asr']) || candidate.model.device !== 'JETSON' || !string(candidate.model.text) || (candidate.inputType === 'VOICE' && !string(candidate.model.asr)) || (candidate.model.asr !== undefined && !string(candidate.model.asr)) ||
+    !validModel(candidate.model) ||
     !Array.isArray(candidate.items) || candidate.items.length > 100 || candidate.customerCandidates.length > 1 && candidate.customerId !== null) return false;
   return candidate.items.every(row => {
     if (!keys(row, ['skuId', 'productName', 'unit', 'quantity', 'issues']) || typeof row.productName !== 'string' || !strings(row.issues) ||
@@ -417,6 +1069,7 @@ function validAppRecognition(candidate) {
   });
 }
 function applyAppRecognition(candidate) {
+  if (isElectronicOnlyPhone() && (!canReviewElectronic() || bill?.mode !== 'ELECTRONIC')) return false;
   if (busy || pending || route !== 'create' || bill?.type !== 'SALE' || bill.correction || bill.sourceJobId) { showMessage('当前不能填入识别候选，请先核对原提交或回到新销售单。', true); return false; }
   if (!validAppRecognition(candidate)) { showMessage('识别候选不完整或不属于当前测试空间；原填写已保留。', true); return false; }
   if (!candidate.items.length) { showMessage('本次未识别到商品，原客户与明细已保留，请修改文字或手工填写。', true); return false; }
@@ -510,7 +1163,12 @@ function renderOrders() {
 }
 function printStatus(order) {
   const attempts = data.printAttempts.filter(item => item.orderId === order.id && item.revision === order.revision);
-  if (isTestWorkbench()) return attempts.some(attempt => attempt.documentId || attempt.document?.id) ? '测试PDF已准备 · 不提交设备' : order.mode === 'ELECTRONIC' ? '测试电子单 · 未准备PDF' : '测试PDF待准备 · 无真实打印';
+  if (canCloudPrint() && cloudOrder(order)) {
+    if (!trialKnown()) return '校准状态暂时无法核对';
+    const state = trialState(order);
+    return state ? trialLabels[state] : regularStatus(order);
+  }
+  if (testPdfOnly()) return attempts.some(attempt => attempt.documentId || attempt.document?.id) ? '测试PDF已准备 · 不提交设备' : order.mode === 'ELECTRONIC' ? '测试电子单 · 未准备PDF' : '测试PDF待准备 · 无真实打印';
   if (!attempts.length) return order.mode === 'ELECTRONIC' ? '电子单 · 未打印' : '待连接打印机';
   const latest = attempts.at(-1);
   return printStatusText(latest.status);
@@ -532,7 +1190,7 @@ function renderPrintAttempt(attempt) {
   const childAttempt = data.printAttempts.find(child => child.reprintOf === attempt.id);
   const canReprint = ['PAPER_NOT_PRINTED', 'FAILED_BEFORE_SPOOL'].includes(attempt.status) && order?.revision === attempt.revision && !childAttempt;
   const pdfId = attempt.documentId ?? attempt.document?.id;
-  if (isTestWorkbench()) return h('section', { class: 'card batch-card test-print-attempt' }, h('h3', {}, `测试任务 · ${order?.customerName ?? '测试单'}`), badge('仅准备 · 未提交真实设备', 'amber'), h('p', { class: 'helper section-spacer' }, `测试单版本 ${attempt.revision} · 每次1份 · ${printStatusText(attempt.status)}`), pdfId ? link('下载测试变量PDF', `/api/documents/${encodeURIComponent(pdfId)}.pdf`, 'btn secondary small') : notice('测试PDF尚未准备，可从该测试单详情继续准备。', 'amber'));
+  if (testPdfOnly()) return h('section', { class: 'card batch-card test-print-attempt' }, h('h3', {}, `测试任务 · ${order?.customerName ?? '测试单'}`), badge('仅准备 · 未提交真实设备', 'amber'), h('p', { class: 'helper section-spacer' }, `测试单版本 ${attempt.revision} · 每次1份`), pdfId ? link('下载测试变量PDF', `/api/documents/${encodeURIComponent(pdfId)}.pdf`, 'btn secondary small') : notice('测试PDF尚未准备，可从该测试单详情继续准备。', 'amber'));
   const pdfLink = pdfId ? link('下载变量 PDF', `/api/documents/${encodeURIComponent(pdfId)}.pdf`, 'btn secondary small') : null;
   if (pdfLink) pdfLink.setAttribute('download', `套打-${attempt.orderId}-v${attempt.revision}.pdf`);
   const paper = printed => mutate(`/api/print-attempts/${encodeURIComponent(attempt.id)}/paper`, { operationId: operationId(), printed }, printed ? '已记录人工看纸：已出纸。销售未重复计入。' : '已记录人工看纸：未出纸，可手动补打 1 份。');
@@ -548,7 +1206,7 @@ function renderPrinting() {
   if (!printQuery.loaded && !printQuery.loading && !printQuery.error) queueMicrotask(() => loadPrintAttempts());
   const attempts = [...data.printAttempts].sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''));
   const registered = data.devices.filter(device => device.active && device.capabilities?.includes('PRINT')).length;
-  return h('div', {}, pageHeading(isTestWorkbench() ? '测试PDF任务' : '打印任务', isTestWorkbench() ? '只准备本地测试PDF和任务，不提交真实设备，不登记真实出纸。' : '每次一份，实际看纸后登记；未知状态不自动重印。', button('刷新任务', () => { void loadPrintAttempts(); render(); }, 'secondary')), h('div', { class: 'selection-summary' }, isTestWorkbench() ? '测试空间未放行真实设备；列表只有测试PDF/任务。' : `已登记打印设备 ${registered} 台；登记信息不等于打印机在线。`), printQuery.error ? notice(printQuery.error, 'amber') : null, attempts.length ? attempts.map(renderPrintAttempt) : h('section', { class: 'card' }, empty(printQuery.loading ? '正在读取打印任务…' : '暂无打印任务，请从已确认销售单选择纸质打印。', 'print')));
+  return h('div', {}, pageHeading(testPdfOnly() ? '测试PDF任务' : '打印任务', testPdfOnly() ? '只准备本地测试PDF和任务，不提交真实设备，不登记真实出纸。' : '每次一份，实际看纸后登记；未知状态不自动重印。', button('刷新任务', () => { void loadPrintAttempts(); render(); }, 'secondary')), h('div', { class: 'selection-summary' }, testPdfOnly() ? '测试空间未放行真实设备；列表只有测试PDF/任务。' : `已登记打印设备 ${registered} 台；登记信息不等于打印机在线。`), printQuery.error ? notice(printQuery.error, 'amber') : null, attempts.length ? attempts.map(renderPrintAttempt) : h('section', { class: 'card' }, empty(printQuery.loading ? '正在读取打印任务…' : '暂无打印任务，请从已确认销售单选择纸质打印。', 'print')));
 }
 function renderOrderDetail(order) {
   const albumAvailable = document.body.dataset.presentation === 'mobile'
@@ -561,10 +1219,10 @@ function renderOrderDetail(order) {
     && typeof order.document.sha256 === 'string'
     && order.document.sha256.length === 64
     && /^[0-9a-f]{64}$/.test(order.document.sha256);
-  const attempts = data.printAttempts.filter(item => item.orderId === order.id);
+  const attempts = isElectronicOnlyPhone() ? [] : data.printAttempts.filter(item => item.orderId === order.id);
   const currentAttempts = attempts.filter(item => item.revision === order.revision && item.status !== 'SUPERSEDED');
   const print = async () => {
-    await mutate('/api/print-attempts', { operationId: operationId(), orderId: order.id, expectedRevision: order.revision }, isTestWorkbench() ? '已准备测试PDF/任务，不提交真实设备；未重复计入测试销售。' : '已准备本单的 1 份打印任务，实际出纸待确认；未新增销售。');
+    await mutate('/api/print-attempts', { operationId: operationId(), orderId: order.id, expectedRevision: order.revision }, testPdfOnly() ? '已准备测试PDF/任务，不提交真实设备；未重复计入测试销售。' : '已准备本单的 1 份打印任务，实际出纸待确认；未新增销售。');
   };
   const needsPdf = currentAttempts.some(attempt => attempt.status === 'PENDING_DEVICE' && !attempt.documentId && !attempt.document?.id);
   let submission = directSubmissionResults.get(order.id);
@@ -582,19 +1240,24 @@ function renderOrderDetail(order) {
   const submissionStatus = submission?.status === 'ORDER_CHANGED' ? 'ORDER_CHANGED' : preparationMissing ? 'PRINT_PREPARATION_FAILED' : submission?.status;
   const alertSubmission = { ...submission, status: submissionStatus };
   const submissionAttention = directSubmissionAttention(alertSubmission);
-  const submissionNotice = order.type === 'SALE' && submissionStatus && submissionStatus !== 'ELECTRONIC_SAVED'
+  const cloudPanel = renderCloudPrint(order);
+  const submissionNotice = (!cloudPanel || submissionStatus === 'ORDER_CHANGED') && order.type === 'SALE' && submissionStatus && submissionStatus !== 'ELECTRONIC_SAVED'
     ? h('div', { class: `notice direct-submission-alert ${submissionAttention ? 'amber' : 'green'}`, role: submissionAttention ? 'alert' : 'status' }, h('strong', {}, submissionStatus === 'PRINT_PREPARATION_FAILED' ? '销售已保存，打印待准备' : submissionStatus === 'ORDER_CHANGED' ? '请核对已更正的订单' : '销售已保存 · 当前打印情况'), h('p', {}, directSubmissionMessage(alertSubmission))) : null;
-  const actions = h('div', { class: 'detail-actions' }, albumAvailable ? link('保存到相册', `/mobile-native/album/${order.document.id}/${order.document.sha256}`, 'btn secondary') : order.document ? link([icon('image', 16), isTestWorkbench() ? '下载测试图片' : '下载正式图片'], `/api/documents/${encodeURIComponent(order.document.id)}.png`, 'btn secondary') : null, order.type === 'SALE' && (currentAttempts.length === 0 || needsPdf) ? button([icon('print', 16), preparationMissing ? '继续准备打印' : isTestWorkbench() ? '准备测试PDF 1份' : '纸质打印 1 份'], print, 'secondary', { 'data-mutation': '', disabled: busy || Boolean(pending) }) : order.type === 'SALE' ? link('查看打印任务', '#printing', 'btn secondary') : null);
+  const printAction = order.type === 'SALE' && canPreparePaper() && (currentAttempts.length === 0 || needsPdf)
+    ? button([icon('print', 16), preparationMissing ? '继续准备打印' : testPdfOnly() ? '准备测试PDF 1份' : '纸质打印 1 份'], print, 'secondary', { 'data-mutation': '', disabled: busy || Boolean(pending) })
+    : currentAttempts.length ? link('查看打印任务', '#printing', 'btn secondary') : null;
+  const actions = h('div', { class: 'detail-actions' }, albumAvailable ? link('保存到相册', `/mobile-native/album/${order.document.id}/${order.document.sha256}`, 'btn secondary') : order.document ? link([icon('image', 16), testPdfOnly() ? '下载测试图片' : '下载正式图片'], `/api/documents/${encodeURIComponent(order.document.id)}.png`, 'btn secondary') : null, printAction);
   if (order.document && !albumAvailable) actions.querySelector('a').setAttribute('download', `${isTestWorkbench() ? '测试-' : ''}${order.type === 'RETURN' ? '退货' : '销售'}单-${order.id}.png`);
   const detail = h('section', { class: 'card form-card' }, h('div', { class: 'detail-head' }, h('div', {}, badge(order.type === 'RETURN' ? '退货单' : '销售单', order.type === 'RETURN' ? 'return' : ''), h('h2', { class: 'section-spacer' }, order.customerName), h('p', {}, `${dateText(order.createdAt)} · 当前版本 ${order.revision}`)), actions),
+    cloudPanel,
     h('div', { class: 'table-scroll' }, h('table', { class: 'detail-items' }, h('thead', {}, h('tr', {}, ['商品名称', '数量', '单位', '单价', '金额'].map(text => h('th', { scope: 'col' }, text)))), h('tbody', {}, order.items.map(item => h('tr', {}, h('td', {}, item.productName), h('td', {}, item.quantity), h('td', {}, item.unit), h('td', {}, money(item.priceCents)), h('td', {}, money(item.lineAmountCents))))))),
     summary(order.totals, false, order.type === 'RETURN'), order.note ? h('p', { class: 'detail-meta section-spacer' }, `备注：${order.note}`) : null,
     h('p', { class: 'detail-meta section-spacer' }, `单号：${order.id}`), order.sourceOrderId ? h('p', { class: 'detail-meta' }, `关联销售单：${order.sourceOrderId} · 原版本 ${order.sourceRevision}`) : null,
-    order.type === 'RETURN' && order.returnBasis === 'CUSTOMER_HISTORY' ? h('p', { class: 'detail-meta section-spacer' }, '按客户历史成交价退货；历史销售记录仅作为取价依据。', order.items.map(item => item.priceSource ? h('span', { class: 'secondary-text' }, `${item.productName}：${returnPriceDescription(item.priceSource)}`) : null)) : null,
-    order.type === 'SALE' ? h('div', { class: 'detail-actions section-spacer' }, button('老板更正此单', () => beginCorrection(order), 'ghost'), button('为该客户开退货单', () => beginReturn(order.customerId), 'ghost')) : null,
+    order.type === 'RETURN' && order.returnBasis === 'CUSTOMER_HISTORY' ? h('p', { class: 'detail-meta section-spacer' }, '按客户历史成交价退货；历史销售记录仅作为取价依据。', order.items.map(item => item.priceSource ? h('span', { class: 'secondary-text' }, `${item.productName}：${returnPriceDescription(item.priceSource, false)}`) : null)) : null,
+    !isElectronicOnlyPhone() && order.type === 'SALE' ? h('div', { class: 'detail-actions section-spacer' }, button('老板更正此单', () => beginCorrection(order), 'ghost'), button('为该客户开退货单', () => beginReturn(order.customerId), 'ghost')) : null,
     order.revisions?.length > 1 ? h('details', { class: 'history' }, h('summary', {}, `查看 ${order.revisions.length} 个保留版本`), order.revisions.map(version => h('div', { class: 'history-item' }, `版本 ${version.revision} · ${version.customerName} · 货款 ¥${money(version.totals.goodsCents)} · 应收 ¥${money(version.totals.receivableCents)}`, h('div', {}, version.items.map(item => `${item.productName} ${item.quantity}${item.unit} × ¥${money(item.priceCents)}`).join('；'))))) : null);
-  const doc = order.document ? card(albumAvailable ? '试点电子单' : isTestWorkbench() ? '测试电子单' : '正式电子单', '引用确认时冻结的客户、商品及价格', h('div', { class: 'card-body' }, h('div', { class: 'document-preview' }, h('img', { class: 'bill-image', src: `/api/documents/${encodeURIComponent(order.document.id)}.png`, alt: `${order.customerName}的${isTestWorkbench() ? '测试' : '正式'}${order.type === 'RETURN' ? '退货' : '销售'}单据` })), h('p', { class: 'document-caption' }, albumAvailable ? '点击「保存到相册」交由APP保存本单冻结图片，保存结果以APP提示为准。' : isTestWorkbench() ? '这是测试图片，非正式成交；原生相册仍待APK验证。' : '浏览器可下载图片。华为原生相册保存能力尚待 APK 接入验证。'))) : card('纸质开单', null, h('div', { class: 'card-body' }, notice(isTestWorkbench() ? '仅本地测试单已保存并计入测试统计；纸质仅准备PDF，未放行真实设备。' : '本单已确认计销。打印设备未连接，待设备接入后处理；没有用浏览器预览冒充真实出纸。', 'amber')));
-  return h('div', {}, button('← 返回订单列表', () => { detailOrderId = null; render(); }, 'ghost page-back'), submissionNotice, detail, doc, h('div', { class: 'section-spacer' }, notice(isTestWorkbench() ? `${printStatus(order)}。测试PDF/任务不提交真实设备，不影响云成交。` : `${printStatus(order)}。打印状态单独记录；每次补打 1 份，不会计入第二次销售。`, 'amber')), h('div', { class: 'section-spacer' }, attempts.map(renderPrintAttempt)));
+  const doc = order.document ? card(albumAvailable ? '试点电子单' : testPdfOnly() ? '测试电子单' : '正式电子单', '引用确认时冻结的客户、商品及价格', h('div', { class: 'card-body' }, h('div', { class: 'document-preview' }, h('img', { class: 'bill-image', src: `/api/documents/${encodeURIComponent(order.document.id)}.png`, alt: `${order.customerName}的${testPdfOnly() ? '测试' : '正式'}${order.type === 'RETURN' ? '退货' : '销售'}单据` })), h('p', { class: 'document-caption' }, albumAvailable ? '点击「保存到相册」交由APP保存本单冻结图片，保存结果以APP提示为准。' : testPdfOnly() ? '这是测试图片，计入本地测试统计。' : '浏览器可下载图片。华为原生相册保存能力尚待 APK 接入验证。'))) : cloudPanel ? null : card('纸质开单', null, h('div', { class: 'card-body' }, notice(testPdfOnly() ? '仅本地测试单已保存并计入测试统计；纸质仅准备PDF，未放行真实设备。' : '本单已确认计销。打印设备未连接，待设备接入后处理；没有用浏览器预览冒充真实出纸。', 'amber')));
+  return h('div', {}, button('← 返回订单列表', () => { detailOrderId = null; render(); }, 'ghost page-back'), submissionNotice, detail, doc, order.type === 'SALE' && canPreparePaper() ? h('div', { class: 'section-spacer' }, notice(testPdfOnly() ? `${printStatus(order)}。` : `${printStatus(order)}。打印状态单独记录；每次补打 1 份，不会计入第二次销售。`, 'amber')) : null, h('div', { class: 'section-spacer' }, attempts.map(renderPrintAttempt)));
 }
 function summary(totals, estimated = true, isReturn = false) {
   if (totals.unverified) return h('div', {}, h('div', { class: 'summary-line' }, '商品货款', h('span', {}, '待服务端校验')), h('div', { class: 'summary-line total' }, '预计应收', h('span', {}, '待服务端校验')), h('p', { class: 'summary-note' }, '当前估算超出安全范围，不显示可能失真的金额；请核对输入，正式金额由服务端校验。'));
@@ -602,16 +1265,42 @@ function summary(totals, estimated = true, isReturn = false) {
 }
 function preferredReturnUnit(units = []) { return ['瓶', '箱'].find(unit => units.includes(unit)) ?? ''; }
 function addBillLine() {
+  const blank = bill.sourceJobId || canReviewElectronic();
   const product = data.products[0];
   const defaultUnit = bill.type === 'RETURN' ? preferredReturnUnit(product?.units) : product?.units[0] ?? '箱';
-  const row = { key: operationId(), skuId: bill.sourceJobId ? '' : product?.id ?? '', unit: bill.sourceJobId ? '' : defaultUnit, quantity: bill.sourceJobId ? '' : '1', price: '', quote: null, manualPrice: false, zeroConfirmed: false, quoteLoading: false, packagingConfirmed: false };
+  const row = { key: operationId(), skuId: blank ? '' : product?.id ?? '', unit: blank ? '' : defaultUnit, quantity: blank ? '' : '1', price: '', quote: null, manualPrice: false, zeroConfirmed: false, quoteLoading: false, packagingConfirmed: false };
   bill.items.push(row); bill.checked = false;
   if (bill.customerId && row.skuId) void quoteBillLine(row, true);
+}
+function electronicReady() {
+  if (!byId(data.customers, bill.customerId) || !bill.items.length) return false;
+  try {
+    parseCents(bill.credit); parseCents(bill.waiver);
+    return bill.items.every(row => {
+      const quote = row.quote;
+      if (!quote || row.quoteLoading || row.quoteError || quote.customerId !== bill.customerId ||
+          quote.skuId !== row.skuId || quote.unit !== row.unit || !byId(data.products, row.skuId)?.units.includes(row.unit)) return false;
+      const price = parseCents(row.price);
+      return parseQuantity(row.quantity) > 0 && (price > 0 || row.zeroConfirmed) && (row.manualPrice || price === quote.priceCents);
+    });
+  } catch { return false; }
+}
+function updateElectronicReview() {
+  if (!canReviewElectronic()) return;
+  const control = document.querySelector('#bill-checked');
+  const saves = document.querySelectorAll('.bill-submit-card button[type="submit"], .cloud-sale');
+  const ready = electronicReady();
+  if (control) control.disabled = !ready || busy || Boolean(pending);
+  for (const save of saves) {
+    save.dataset.mutationBlocked = String(!ready || !bill.checked);
+    save.disabled = busy || Boolean(pending) || !ready || !bill.checked;
+  }
 }
 function resetCheck() {
   bill.checked = false;
   const control = document.querySelector('#bill-checked'); if (control) control.checked = false;
   const totals = document.querySelector('#bill-summary'); if (totals) totals.replaceChildren(summary(estimateBill(), true, bill.type === 'RETURN'));
+  updateElectronicReview();
   presentation?.refreshBillPreview?.(ui);
 }
 function estimateBill() {
@@ -651,6 +1340,12 @@ async function quoteBillLine(row, replacePrice) {
   row.quoteLoading = true; row.quoteError = null;
   try {
     const quote = await request(`${isReturn ? '/api/return-prices' : '/api/prices'}?${new URLSearchParams({ customerId: bill.customerId, skuId: row.skuId, unit: row.unit })}`);
+    if (canReviewElectronic() && isCurrentRowQuoteRequest(row, token) &&
+        (!quote || quote.customerId !== bill.customerId || quote.skuId !== row.skuId || quote.unit !== row.unit ||
+          typeof quote.version !== 'string' || !quote.version.trim() ||
+          (quote.source === 'MISSING' ? quote.priceCents !== null : !Number.isSafeInteger(quote.priceCents) || quote.priceCents < 0))) {
+      throw new Error('客户、商品、单位或价格回执不符，请重读客户价。');
+    }
     applyRowQuoteResponse(row, token, quote, replacePrice);
   } catch (error) { if (isCurrentRowQuoteRequest(row, token)) { row.quote = null; row.quoteError = error.message; } }
   finally {
@@ -667,13 +1362,19 @@ function invalidateBillQuote(row, clearPrice = true) {
   row.packagingConfirmed = false;
   if (clearPrice) { row.price = ''; row.manualPrice = false; row.zeroConfirmed = false; }
 }
+function electronicPriceSource(quote, product) {
+  if (quote.source === 'MISSING') return '暂无客户价，请手填单价';
+  const price = `¥${money(quote.priceCents)}/${quote.unit}`;
+  if (quote.source === 'CASE_DERIVED') return `箱价拆瓶 · 每箱 ${product.bottlesPerCase} 瓶 · 到角 ${price}`;
+  return ['ORDER_MANUAL', 'CORRECTION_MANUAL'].includes(quote.source) ? `该客户历史开单价 ${price}` : `该客户有效价 ${price}`;
+}
 function renderBillLine(row, index) {
   const isReturn = bill.type === 'RETURN';
   const product = byId(data.products, row.skuId);
   const productSelect = select([{ value: '', label: '请选择商品' }, ...data.products.map(item => ({ value: item.id, label: item.name }))], row.skuId, event => {
     row.skuId = event.target.value;
     const productUnits = byId(data.products, row.skuId)?.units ?? [];
-    row.unit = bill.sourceJobId ? '' : (isReturn ? preferredReturnUnit(productUnits) : productUnits[0]) ?? '';
+    row.unit = bill.sourceJobId || canReviewElectronic() ? '' : (isReturn ? preferredReturnUnit(productUnits) : productUnits[0]) ?? '';
     invalidateBillQuote(row); resetCheck(); render(); void quoteBillLine(row, true);
   }, { 'aria-label': `第${index + 1}行商品` });
   const units = isReturn ? ['瓶', '箱'].filter(value => product?.units.includes(value)) : product?.units ?? [];
@@ -686,25 +1387,32 @@ function renderBillLine(row, index) {
   const quantity = h('input', { type: 'number', inputMode: 'numeric', min: 1, step: 1, value: row.quantity, on: { input: event => { row.quantity = event.target.value; resetCheck(); updateTotal(); } } });
   const price = h('input', { type: 'text', inputMode: 'decimal', readOnly: isReturn, 'aria-label': `第${index + 1}行单价`, placeholder: isReturn ? '历史价待核对' : row.quote?.source === 'MISSING' ? '请手工填写' : '读取价格中…', value: row.price, on: { input: event => { if (isReturn) return; markRowPriceEdited(row); row.price = event.target.value; row.manualPrice = true; row.zeroConfirmed = false; zeroLabel.hidden = row.price === '' || Number(row.price) !== 0; zeroLabel.querySelector('input').checked = false; resetCheck(); updateTotal(); } } });
   updateTotal();
-  const source = row.quoteLoading ? `正在读取${isReturn ? '历史成交价' : isTestWorkbench() ? '测试参考价' : '最新客户价'}…` : row.quoteError ? `取价失败：${row.quoteError}` : !row.quote ? '请先补全客户、商品和单位' : isReturn ? returnPriceDescription(row.quote) : isTestWorkbench() ? testWorkbench.quoteDescription(row.quote, product) : row.quote.source === 'MISSING' ? '暂无客户价，需人工填写' : row.quote.source === 'CASE_DERIVED' ? '箱价拆瓶 · 已到角' : '已读取当前客户有效价';
+  const source = row.quoteLoading ? `正在读取${isReturn ? '历史成交价' : isTestWorkbench() ? '测试参考价' : '最新客户价'}…` : row.quoteError ? `取价失败：${row.quoteError}` : !row.quote ? '请先补全客户、商品和单位' : isReturn ? returnPriceDescription(row.quote) : isTestWorkbench() ? testWorkbench.quoteDescription(row.quote, product) : canReviewElectronic() ? electronicPriceSource(row.quote, product) : row.quote.source === 'MISSING' ? '暂无客户价，需人工填写' : row.quote.source === 'CASE_DERIVED' ? '箱价拆瓶 · 已到角' : '已读取当前客户有效价';
   const packaging = isReturn && row.quote?.requiresPackagingConfirmation ? h('label', { class: 'check-label packaging-check' }, h('input', { type: 'checkbox', checked: Boolean(row.packagingConfirmed), 'aria-label': `第${index + 1}行包装瓶数确认`, on: { change: event => { row.packagingConfirmed = event.target.checked; resetCheck(); } } }), `历史单未冻结包装，现按商品资料每箱 ${row.quote.bottlesPerCase} 瓶；我已核对瓶数`) : null;
-  return h('div', { class: 'line-card', 'data-row-key': row.key }, h('div', { class: 'line-top' }, `商品 ${String(index + 1).padStart(2, '0')}`, button('移除', () => { bill.items = bill.items.filter(item => item !== row); resetCheck(); render(); }, 'ghost', { disabled: bill.items.length === 1, 'aria-label': `移除第${index + 1}行商品` })), row.candidateProductName ? h('p', { class: 'candidate-hint' }, `原识别商品提示：${row.candidateProductName}`) : null, h('div', { class: `line-grid${isReturn ? ' return-line-grid' : ''}` }, field('商品名称', productSelect, presentation?.showProductName && product?.name.length > 20 ? product.name : null, 'product-field'), unitField, field(isReturn ? `退货数量${row.unit ? ` / ${row.unit}` : ''}` : '数量', quantity), field('单价 / 元', price, null, 'price-field')), h('div', { class: 'line-meta' }, h('span', { class: `price-source${['MISSING', 'AMBIGUOUS'].includes(row.quote?.source) || row.quoteError || !row.quote ? ' missing' : ''}` }, source), totalLabel), packaging, !isReturn ? zeroLabel : null, isTestWorkbench() ? button('重读测试参考价', () => { void quoteBillLine(row, !row.manualPrice); }, 'ghost small', { disabled: busy || Boolean(pending) || row.quoteLoading }) : null, testWorkbench.packagingEditor(product));
+  return h('div', { class: 'line-card', 'data-row-key': row.key }, h('div', { class: 'line-top' }, `商品 ${String(index + 1).padStart(2, '0')}`, button('移除', () => { bill.items = bill.items.filter(item => item !== row); resetCheck(); render(); }, 'ghost', { disabled: bill.items.length === 1, 'aria-label': `移除第${index + 1}行商品` })), row.candidateProductName ? h('p', { class: 'candidate-hint' }, `原识别商品提示：${row.candidateProductName}`) : null, h('div', { class: `line-grid${isReturn ? ' return-line-grid' : ''}` }, field('商品名称', productSelect, presentation?.showProductName && product?.name.length > 20 ? product.name : null, 'product-field'), unitField, field(isReturn ? `退货数量${row.unit ? ` / ${row.unit}` : ''}` : '数量', quantity), field('单价 / 元', price, null, 'price-field')), h('div', { class: 'line-meta' }, h('span', { class: `price-source${['MISSING', 'AMBIGUOUS'].includes(row.quote?.source) || row.quoteError || !row.quote ? ' missing' : ''}` }, source), totalLabel), packaging, !isReturn ? zeroLabel : null, isReturn || isTestWorkbench() || canReviewElectronic() ? button(isReturn ? '重读历史价与可退数量' : canReviewElectronic() ? '重读客户价' : '重读测试参考价', () => { if (canReviewElectronic()) resetCheck(); void quoteBillLine(row, !row.manualPrice); }, 'ghost small', { disabled: busy || Boolean(pending) || row.quoteLoading }) : null, testWorkbench.packagingEditor(product));
 }
-function returnPriceDescription(quote) {
+function returnPriceDescription(quote, includeQuantity = true) {
   if (quote.source === 'MISSING') return '暂无该客户历史箱价，不能办理此项退货';
   if (quote.source === 'AMBIGUOUS') return '最近历史成交存在多个价格，需先核对，不能保存';
   const price = quote.source === 'HISTORY_CASE_DERIVED' ? `历史箱价 ¥${money(quote.casePriceCents)} ÷ ${quote.bottlesPerCase} 瓶，单瓶已四舍五入到角` : '已读取该客户历史箱价';
-  return `${price}${quote.sourceOrderId ? ` · 取价记录 ${quote.sourceOrderId}${quote.sourceRevision ? ` / v${quote.sourceRevision}` : ''}` : ''}`;
+  return `${price}${quote.sourceOrderId ? ` · 取价记录 ${quote.sourceOrderId}${quote.sourceRevision ? ` / v${quote.sourceRevision}` : ''}` : ''}${includeQuantity ? ` · ${returnQuantityDescription(quote)}` : ''}`;
+}
+function returnQuantityDescription(quote) {
+  const balance = quote?.returnQuantity;
+  if (!balance) return '累计可退数量待服务端核验；未返回额度不代表无限可退';
+  const valid = ['purchasedQuantity', 'returnedQuantity', 'availableQuantity'].every(key => typeof balance[key] === 'string' && /^(0|[1-9][0-9]*)$/.test(balance[key]) && !balance[key].endsWith('\n'));
+  if (!valid || !['瓶', '条'].includes(balance.baseUnit)) return '累计可退数量回执不完整，请重读后核对；保存仍由服务端校验';
+  return `累计已购 ${balance.purchasedQuantity}${balance.baseUnit} · 已退 ${balance.returnedQuantity}${balance.baseUnit} · 可退 ${balance.availableQuantity}${balance.baseUnit}${balance.canSave === false ? ' · 历史数量无法核定，暂不能保存' : ''}${balance.warnings?.length ? ' · 历史记录含警告，请核对' : ''}；整箱按冻结包装折算，重复行及并发提交由服务端合并校验`;
 }
 function renderCreate() {
   if (!bill) { bill = newBill(); addBillLine(); }
   const correction = Boolean(bill.correction);
   const chooseType = type => { if (bill.type !== type) { if (type === 'RETURN') beginReturn(); else beginSale(); } };
-  const modeSwitch = correction ? notice(`正在更正原销售单版本 ${bill.correction.expectedRevision}。保存后保留前后记录、冲回旧销售；非零更正单价成为以后售价。`, 'amber') : h('div', { class: 'segmented', role: 'group', 'aria-label': '开单类型' }, button('销售开单', () => chooseType('SALE'), '', { class: bill.type === 'SALE' ? 'active' : '' }), button('退货开单', () => chooseType('RETURN'), '', { class: bill.type === 'RETURN' ? 'active' : '' }));
+  const modeSwitch = isElectronicOnlyPhone() ? null : correction ? notice(`正在更正原销售单版本 ${bill.correction.expectedRevision}。保存后保留前后记录、冲回旧销售；非零更正单价成为以后售价。`, 'amber') : h('div', { class: 'segmented', role: 'group', 'aria-label': '开单类型' }, button('销售开单', () => chooseType('SALE'), '', { class: bill.type === 'SALE' ? 'active' : '' }), button('退货开单', () => chooseType('RETURN'), '', { class: bill.type === 'RETURN' ? 'active' : '' }));
   const sourceInfo = bill.sourceJobId ? h('section', { class: 'card form-card' }, badge('识别候选 · 必须人工核对', 'amber'), h('p', { class: 'helper section-spacer' }, `任务 ${bill.sourceJobId} · 候选版本 ${bill.candidateVersion}`), bill.candidateIssues.length ? h('ul', { class: 'candidate-issues' }, bill.candidateIssues.map(issue => h('li', {}, issue))) : null, bill.originalMessages.length ? h('details', { class: 'history' }, h('summary', {}, '查看转发原文'), bill.originalMessages.map(message => h('div', { class: 'history-item' }, message.text || (message.type === 'IMAGE' ? '图片消息' : message.type === 'VOICE' ? '语音消息' : '无文字内容'), message.media?.length ? h('p', {}, `附件 ${message.media.length} 份，按受控媒体引用保留`) : null))) : null) : null;
-  return h('div', {}, pageHeading(correction ? '更正销售单' : bill.sourceJobId ? '人工核对开单' : bill.type === 'RETURN' ? '退货开单' : '图片开单', bill.type === 'RETURN' ? '选择客户与退回商品，按该客户历史箱价取价；散瓶除以每箱瓶数并四舍五入到角。' : bill.sourceJobId ? '识别结果只是候选；补全缺项、核对价格后再确认。' : isTestWorkbench() ? '真实客户与来源价仅用于测试；价格、包装可在手机补齐，下次测试复用。' : '手工填写并核对，生成可下载的正式电子单。', link('查看订单 →', '#orders', 'text-link')), modeSwitch, sourceInfo,
+  return h('div', {}, pageHeading(correction ? '更正销售单' : bill.sourceJobId ? '人工核对开单' : bill.type === 'RETURN' ? '退货开单' : '图片开单', bill.type === 'RETURN' ? '选择客户与退回商品，按该客户历史箱价取价；散瓶除以每箱瓶数并四舍五入到角。' : bill.sourceJobId ? '识别结果只是候选；补全缺项、核对价格后再确认。' : isTestWorkbench() ? '真实客户与来源价仅用于测试；价格、包装可在手机补齐，下次测试复用。' : canCloudPrint() ? '填入识别结果或手工填写，核对后保存电子单。' : canReviewElectronic() ? '填入识别候选或手工填写，核对后保存试点电子单。' : '手工填写并核对，生成可下载的正式电子单。', link('查看订单 →', '#orders', 'text-link')), modeSwitch, sourceInfo,
     bill.type === 'RETURN' ? renderReturnForm() : renderSaleForm(),
-    h('div', { class: 'section-spacer' }, notice(document.body.dataset.presentation === 'mobile' ? '文字与语音识别状态见开单内容区；识别只提供候选，需人工填入并保存。锁屏提醒和原生相册能力仍按 APK 实测。' : '文字与语音识别请使用手机版开单内容区；当前表单仍可手工填写。锁屏提醒和原生相册能力仍按 APK 实测。')));
+    h('div', { class: 'section-spacer' }, notice(canCloudPrint() ? '电子单可保存到相册。普通打印和补打暂停。' : document.body.dataset.presentation === 'mobile' ? '文字与语音识别状态见开单内容区；识别只提供候选，需人工填入并保存。原生相册能力仍按 APK 实测。' : '文字与语音识别请使用手机版开单内容区；当前表单仍可手工填写。原生相册能力仍按 APK 实测。')));
 }
 function renderSaleForm() {
   const customer = byId(data.customers, bill.customerId);
@@ -719,37 +1427,48 @@ function renderSaleForm() {
 function renderReturnForm() {
   const customer = byId(data.customers, bill.customerId);
   const customerSelect = select([{ value: '', label: '请选择退货客户' }, ...data.customers.map(item => ({ value: item.id, label: `${item.name}${item.address ? ` · ${item.address}` : ''}` }))], bill.customerId, event => { bill.customerId = event.target.value; bill.items.forEach(row => invalidateBillQuote(row)); resetCheck(); render(); void quoteAllBillLines(true); });
-  return h('form', { on: { submit: event => { event.preventDefault(); void submitBill(); } } }, h('section', { class: 'card form-card' }, h('div', { class: 'section-label' }, h('span', {}, '1'), '选择退货客户'), h('div', { class: 'form-grid' }, field('客户名称', customerSelect), field('客户地址', h('input', { value: customer?.address || '未填写地址', readOnly: true })))), h('section', { class: 'card form-card bill-items-card' }, h('div', { class: 'section-label' }, h('span', {}, '2'), '退货商品明细'), h('div', {}, bill.items.map(renderBillLine)), button([icon('plus', 16), '添加退货商品'], () => { addBillLine(); render(); }, 'secondary small', { disabled: bill.items.length >= 100 })), h('div', { class: 'form-bottom' }, h('section', { class: 'card form-card' }, field('退货备注', h('textarea', { maxLength: 2000, value: bill.note, placeholder: '记录退货原因或说明', on: { input: event => { bill.note = event.target.value; resetCheck(); } } })), h('div', { class: 'section-spacer' }, notice('退货单抵减销售，不改变客户以后售价。价格由历史开单记录读取，不能在退货中调价；此处记录商品退回，不办理现金退款。'))), renderSubmitCard()));
+  return h('form', { on: { submit: event => { event.preventDefault(); void submitBill(); } } }, h('section', { class: 'card form-card' }, h('div', { class: 'section-label' }, h('span', {}, '1'), '选择退货客户'), h('div', { class: 'form-grid' }, field('客户名称', customerSelect), field('客户地址', h('input', { value: customer?.address || '未填写地址', readOnly: true })))), h('section', { class: 'card form-card bill-items-card' }, h('div', { class: 'section-label' }, h('span', {}, '2'), '退货商品明细'), h('div', {}, bill.items.map(renderBillLine)), button([icon('plus', 16), '添加退货商品'], () => { addBillLine(); render(); }, 'secondary small', { disabled: bill.items.length >= 100 })), h('div', { class: 'form-bottom' }, h('section', { class: 'card form-card' }, field('退货备注', h('textarea', { maxLength: 2000, value: bill.note, placeholder: '记录退货原因或说明', on: { input: event => { bill.note = event.target.value; resetCheck(); } } })), h('div', { class: 'section-spacer' }, notice(isTestWorkbench() ? '测试退货仅抵减本测试空间销售，不写真实云成交。按该客户确认订单累计已购减已退核验可退数量；并发提交以服务端原子校验为准。历史价只读，不改常规售价，不办理现金退款。' : '按该客户确认订单累计已购减已退核验可退数量；多行同商品合并校验，并发提交以服务端原子校验为准。历史价只读，不改常规售价，不办理现金退款。'))), renderSubmitCard()));
 }
 function customerReturnUnavailableReason() {
-  return bill?.type === 'RETURN' && data.customerHistoryReturn?.canSave === false ? data.customerHistoryReturn.unavailableReason || '退货数量规则尚未确认，当前可核对预览，暂不能保存。' : '';
+  return bill?.type === 'RETURN' && data.customerHistoryReturn?.canSave === false ? data.customerHistoryReturn.unavailableReason || '当前入口暂未开放退货保存，可保留填写；累计可退数量由服务端核验。' : '';
 }
 function renderSubmitCard() {
   const unavailableReason = customerReturnUnavailableReason();
-  const legacyCheck = isLegacyWorkflow() ? h('label', { class: 'check-label' }, h('input', { id: 'bill-checked', type: 'checkbox', checked: bill.checked, on: { change: event => { bill.checked = event.target.checked; } } }), '已核对客户、商品、数量和单价') : null;
-  const submit = (text, mode, secondary = false) => h('button', { type: 'submit', value: mode, class: `btn${secondary ? ' secondary' : ''}`, 'data-mutation': '', 'data-mutation-blocked': Boolean(unavailableReason), disabled: busy || Boolean(pending) || Boolean(unavailableReason), on: { click: () => { bill.mode = mode; } } }, icon(mode === 'PAPER' ? 'print' : 'check', 17), text);
+  const review = canReviewElectronic();
+  const incomplete = review && !electronicReady();
+  const blocked = Boolean(unavailableReason) || review && (incomplete || !bill.checked);
+  const legacyCheck = isLegacyWorkflow() || review ? h('label', { class: 'check-label' }, h('input', { id: 'bill-checked', type: 'checkbox', checked: bill.checked, disabled: incomplete || review && (busy || Boolean(pending)), on: { change: event => {
+    bill.checked = event.target.checked && (!review || electronicReady()); updateElectronicReview();
+  } } }), review ? '已核对客户、商品、数量、单位、单价和应收' : '已核对客户、商品、数量和单价') : null;
+  const submit = (text, mode, secondary = false) => h('button', { type: 'submit', value: mode, class: `btn${secondary ? ' secondary' : ''}`, 'data-mutation': '', 'data-mutation-blocked': blocked, disabled: busy || Boolean(pending) || blocked, on: { click: () => { bill.mode = mode; } } }, icon(mode === 'PAPER' ? 'print' : 'check', 17), text);
   const directSale = bill.type === 'SALE' && !bill.correction && !bill.sourceJobId;
-  const buttons = directSale ? h('div', { class: 'direct-submit-actions' }, submit(isTestWorkbench() ? '保存测试电子单' : '保存电子单', 'ELECTRONIC'), submit(isTestWorkbench() ? '准备测试纸质单' : '纸质打印开单', 'PAPER', true)) : submit(bill.correction ? '确认更正并保存' : bill.type === 'RETURN' ? '确认退货并保存图片' : bill.mode === 'PAPER' ? '纸质打印开单' : '保存电子单', bill.mode);
-  return h('section', { class: 'card form-card bill-submit-card' }, h('div', { class: 'section-label' }, h('span', {}, bill.type === 'RETURN' ? '3' : '4'), bill.type === 'RETURN' ? '确认退货' : '核对并开单'), h('div', { id: 'bill-summary' }, summary(estimateBill(), true, bill.type === 'RETURN')), h('div', { class: 'submit-area' }, unavailableReason ? notice(unavailableReason, 'amber') : null, legacyCheck, buttons, h('p', { class: 'summary-note' }, bill.correction ? '保留原版本并冲回，计入更正后的结果。' : bill.type === 'RETURN' ? '正式退货图片保存成功后抵减销售；不改变客户以后售价。' : directSale ? isTestWorkbench() ? '点击只确认测试单，计入本测试统计；纸质只准备测试PDF与任务，不提交设备。' : '点击提交即确认本单。电子保存不自动打印；纸质开单准备1份PDF与打印任务，实际出纸另记。' : '确认即一次计销；PDF准备和实际出纸分别记录。')));
+  const buttons = directSale ? h('div', { class: 'direct-submit-actions' }, submit(testPdfOnly() ? '保存测试电子单' : '保存电子单', 'ELECTRONIC'), (canPreparePaper() ? submit(testPdfOnly() ? '准备测试纸质单' : '纸质打印开单', 'PAPER', true) : null)) : submit(bill.correction ? '确认更正并保存' : bill.type === 'RETURN' ? isTestWorkbench() ? '确认测试退货并保存图片' : '确认退货并保存图片' : bill.mode === 'PAPER' ? '纸质打印开单' : '保存电子单', bill.mode);
+  const directNote = canCloudPrint() ? '保存电子单只计销一次，不发送打印任务。' : testPdfOnly() ? '开单计入本地测试统计。纸质单仅生成测试PDF。'
+    : canPreparePaper() ? '电子保存不自动打印。纸质开单准备1份PDF与打印任务，实际出纸另记。' : '保存后计入试点销售统计。';
+  return h('section', { class: 'card form-card bill-submit-card' }, h('div', { class: 'section-label' }, h('span', {}, bill.type === 'RETURN' ? '3' : '4'), bill.type === 'RETURN' ? '确认退货' : '核对并开单'), h('div', { id: 'bill-summary' }, summary(estimateBill(), true, bill.type === 'RETURN')), h('div', { class: 'submit-area' }, unavailableReason ? notice(unavailableReason, 'amber') : null, legacyCheck, buttons, h('p', { class: 'summary-note' }, bill.correction ? '保留原版本并冲回，计入更正后的结果。' : bill.type === 'RETURN' ? isTestWorkbench() ? '测试退货只抵减本测试空间的销售，不写真实云成交，也不改变客户常规售价。' : '退货图片保存成功后抵减销售；不改变客户以后售价。' : directSale ? directNote : '确认即一次计销；PDF准备和实际出纸分别记录。')));
 }
 async function submitBill(modeOverride) {
   if (busy || pending) { if (pending) showMessage('请先核对上一笔提交结果。', true); return; }
   try {
     const unavailableReason = customerReturnUnavailableReason();
     if (unavailableReason) throw new Error(unavailableReason);
-    if (isLegacyWorkflow() && !bill.checked) throw new Error('请先勾选人工核对。');
+    if (isElectronicOnlyPhone() && (bill.type !== 'SALE' || bill.correction || bill.sourceJobId ||
+        (modeOverride ?? bill.mode) !== 'ELECTRONIC')) throw new Error('此试点仅支持保存电子销售单。');
+    if (canReviewElectronic() && !electronicReady()) throw new Error('请先补全客户、商品、数量、单位和单价，再核对应收。');
+    if ((isLegacyWorkflow() || canReviewElectronic()) && !bill.checked) throw new Error('请先勾选人工核对。');
     if (bill.type === 'RETURN') {
       if (!byId(data.customers, bill.customerId) || !bill.items.length) throw new Error('请选择退货客户并添加退货商品。');
       const items = bill.items.map(row => {
         if (!byId(data.products, row.skuId) || !['箱', '瓶'].includes(row.unit) || !byId(data.products, row.skuId).units.includes(row.unit)) throw new Error('请逐行选择退货商品及箱或瓶单位。');
         if (row.quoteLoading || row.quoteError || !row.quote) throw new Error('历史成交价尚未读取，请稍候或重新选择商品重试。');
+        if (row.quote.returnQuantity?.canSave === false) throw new Error('该商品历史数量无法核定，暂不能保存；客户和明细已保留，请重读历史价与累计可退数量。');
         if (!['HISTORY_CASE', 'HISTORY_CASE_DERIVED'].includes(row.quote.source) || row.quote.priceCents == null || !row.quote.version) throw new Error(returnPriceDescription(row.quote));
         if (row.quote.requiresPackagingConfirmation && !row.packagingConfirmed) throw new Error('请逐行核对并确认每箱瓶数。');
         const priceCents = parseCents(row.price, '退货单价');
         if (priceCents !== row.quote.priceCents) throw new Error('退货价格与历史报价不一致，请重新取价核对。');
         return { skuId: row.skuId, unit: row.unit, quantity: parseQuantity(row.quantity), priceCents, returnPriceVersion: row.quote.version, ...(row.quote.requiresPackagingConfirmation ? { packagingConfirmed: Boolean(row.packagingConfirmed) } : {}) };
       });
-      await mutate('/api/returns', { operationId: operationId(), returnBasis: 'CUSTOMER_HISTORY', checked: true, customerId: bill.customerId, items, note: bill.note }, '退货单正式图片已保存，已抵减销售，原客户售价保持。');
+      await mutate('/api/returns', { operationId: operationId(), returnBasis: 'CUSTOMER_HISTORY', checked: true, customerId: bill.customerId, items, note: bill.note }, isTestWorkbench() ? '测试退货图片已保存，仅抵减本测试空间销售，不写真实云成交，原客户售价保持。' : '退货单图片已保存，已抵减销售，原客户售价保持。');
       return;
     }
     if (!bill.customerId || !bill.items.length) throw new Error('请选择客户并添加商品。');
@@ -772,7 +1491,7 @@ async function submitBill(modeOverride) {
       }
       if (bill.appRecognition != null) {
         if (isLegacyWorkflow() || bill.sourceJobId || !validAppRecognitionRef(bill.appRecognition)) throw new Error('APP识别关联无效，原填写保留，请重新识别并采用候选。');
-        if (!isTestWorkbench() || data.appRecognitionReview?.supported !== true || data.appRecognitionReview.scope !== 'TEST_ONLY') throw new Error('当前服务尚不支持APP识别纠错关联；原填写与关联已保留，请更新服务后再保存。');
+        if (!(canReviewElectronic() || isTestWorkbench() || data.mode === 'FIRST_DEVICE_TEST' && data.appIntegratedTrial) || data.appRecognitionReview?.supported !== true || data.appRecognitionReview.scope !== 'TEST_ONLY') throw new Error('当前服务尚不支持APP识别纠错关联；原填写与关联已保留，请更新服务后再保存。');
         payload.appRecognition = { id: bill.appRecognition.id, version: bill.appRecognition.version };
       }
       await mutate(bill.sourceJobId ? '/api/sales' : '/api/app/sales', payload, payload.mode === 'PAPER' ? '纸质销售结果已返回，请核对本单打印准备状态。' : '电子单已保存，已计销一次。');
@@ -788,7 +1507,8 @@ function beginCorrection(order) {
   navigate('create'); void quoteAllBillLines(false);
 }
 function makeMasterEditor(kind, record = null) {
-  return { kind, id: record?.id ?? null, expectedVersion: String(record?.version ?? 1), name: record?.name ?? '', address: record?.address ?? '', contact: record?.contact ?? '', phone: record?.phone ?? '', aliasesText: (record?.aliases ?? []).join('\n'), units: [...(record?.units ?? ['箱', '瓶'])], bottlesPerCase: String(record?.bottlesPerCase ?? 24) };
+  const recognitionAliases = record?.recognitionAliases?.map(alias => ({ ...alias })) ?? null;
+  return { kind, id: record?.id ?? null, expectedVersion: String(record?.version ?? 1), name: record?.name ?? '', address: record?.address ?? '', contact: record?.contact ?? '', phone: record?.phone ?? '', aliasesText: (record?.aliases ?? []).join('\n'), units: [...(record?.units ?? ['箱', '瓶'])], bottlesPerCase: String(record?.bottlesPerCase ?? 24), recognitionAliases };
 }
 async function saveMaster() {
   const editor = masterEditor;
@@ -804,9 +1524,32 @@ async function saveMaster() {
     } else {
       if (!editor.units.length) throw new Error('请至少选择一个计价单位。');
       Object.assign(payload, { units: [...editor.units], bottlesPerCase: parseQuantity(editor.bottlesPerCase) });
+      if (editor.recognitionAliases !== null) {
+        if (editor.recognitionAliases.some(alias => !alias.name.trim())) throw new Error('请填写商品别名，或移除空白行。');
+        payload.recognitionAliases = editor.recognitionAliases.map(({ name, customerId }) => ({ name: name.trim(), customerId }));
+      }
     }
     await mutate(`/api/${editor.kind}`, payload, editor.kind === 'customers' ? '客户资料已保存；同名客户按地址区分。' : '商品资料已保存，包装修改只影响后续派生价。');
   } catch (error) { showMessage(error.message, true); }
+}
+function renderProductAliases(editor) {
+  const aliases = editor.recognitionAliases ?? [];
+  const options = [{ value: '', label: '全部客户' },
+    ...data.customers.map(item => ({ value: item.id, label: [item.name, item.address].filter(Boolean).join(' · ') }))];
+  function addAlias() {
+    editor.recognitionAliases ??= [];
+    editor.recognitionAliases.push({ name: '', customerId: null });
+    render();
+    document.getElementById(`product-alias-${editor.recognitionAliases.length - 1}`)?.focus();
+  }
+  return h('section', { class: 'field full', 'aria-label': '商品别名' },
+    h('span', {}, '商品别名'),
+    aliases.map((alias, index) => h('div', { class: 'form-grid section-spacer' },
+      field('别名名称', h('input', { id: `product-alias-${index}`, value: alias.name, required: true, maxLength: 200,
+        on: { input: event => { alias.name = event.target.value; } } })),
+      field('适用客户', select(options, alias.customerId, event => { alias.customerId = event.target.value || null; })),
+      button('移除此别名', () => { aliases.splice(index, 1); render(); }, 'ghost small'))),
+    h('div', { class: 'detail-actions' }, button('添加商品别名', addAlias, 'secondary small', { disabled: aliases.length >= 100 })));
 }
 function renderMasters() {
   if (isCustomerCloud()) return cloudCustomers.render();
@@ -817,6 +1560,7 @@ function renderMasters() {
   const choose = id => { masterEditor = makeMasterEditor(editor.kind, byId(data[editor.kind], id) ?? null); render(); };
   const options = [{ value: '', label: customers ? '＋ 新增客户' : '＋ 新增商品' }, ...data[editor.kind].map(item => ({ value: item.id, label: customers ? `${item.name} · ${item.address || '地址未填'}` : item.name }))];
   const fields = customers ? [field('客户地址', inputFor('address', { required: true, maxLength: 500 }), '同名客户以地址区分。'), field('联系人', inputFor('contact', { maxLength: 100 })), field('联系电话', inputFor('phone', { type: 'tel', maxLength: 100 })), field('常用别名', h('textarea', { value: editor.aliasesText, placeholder: '每行一个，例如：好运店', on: { input: event => { editor.aliasesText = event.target.value; } } }), '不同客户可有相同别名；有歧义时必须人工选择。', 'full')] : [field('每箱瓶数', inputFor('bottlesPerCase', { type: 'number', inputMode: 'numeric', min: 1, step: 1, required: true }), '用于箱价拆瓶并四舍五入到角。'), h('div', { class: 'field full' }, h('span', {}, '可用计价单位'), h('div', { class: 'unit-options' }, ['箱', '瓶'].map(unit => h('label', { class: 'check-label' }, h('input', { type: 'checkbox', checked: editor.units.includes(unit), on: { change: event => { editor.units = event.target.checked ? [...new Set([...editor.units, unit])] : editor.units.filter(value => value !== unit); } } }), unit))))];
+  if (!customers && data.mode !== 'FIRST_DEVICE_TEST') fields.push(renderProductAliases(editor));
   return h('div', {}, pageHeading('客户与商品', '维护正式主档；重名保留、版本冲突时重新核对。', link('客户调价 →', '#prices', 'text-link')), h('div', { class: 'segmented', role: 'group', 'aria-label': '主档类别' }, button('客户资料', () => { masterEditor = makeMasterEditor('customers'); render(); }, '', { class: customers ? 'active' : '' }), button('商品资料', () => { masterEditor = makeMasterEditor('products'); render(); }, '', { class: customers ? '' : 'active' })),
     h('section', { class: 'card form-card' }, field(customers ? '选择客户或新增' : '选择商品或新增', select(options, editor.id ?? '', event => choose(event.target.value))), h('div', { class: 'detail-actions section-spacer' }, button(customers ? '新增客户' : '新增商品', () => choose(''), 'secondary small'), editor.id ? button('重新载入当前记录', async () => { try { await refresh(false); if (masterEditor !== editor) return; choose(editor.id); clearMessage(); } catch (error) { showMessage(error.message, true); } }, 'ghost') : null), editor.id ? h('p', { class: 'helper section-spacer' }, `记录 ${editor.id} · 当前编辑版本 ${editor.expectedVersion}`) : null),
     h('form', { class: 'card form-card', on: { submit: event => { event.preventDefault(); void saveMaster(); } } }, h('fieldset', { class: 'master-fieldset', 'data-mutation': '', disabled: busy || Boolean(pending) }, h('div', { class: 'section-label' }, editor.id ? '修改资料' : customers ? '新增客户' : '新增商品'), h('div', { class: 'form-grid' }, field(customers ? '客户名称' : '商品名称', inputFor('name', { required: true, maxLength: 200 })), fields), h('div', { class: 'detail-actions section-spacer' }, h('button', { type: 'submit', class: 'btn', 'data-mutation': '', disabled: busy || Boolean(pending) }, '保存资料')))), notice(customers ? '这里维护客户身份和别名，不会授权其成为转单人或管理账号。版本冲突时保留当前填写内容，点击“重新载入当前记录”后再核对。' : '包装和单位修改影响后续取价；已确认订单和单据保持冻结。当前不开放删除历史商品或改动历史单。'));
@@ -830,6 +1574,14 @@ function renderPrices() {
   const editor = priceEditor;
   const product = byId(data.products, editor.skuId);
   const reload = () => { editor.quote = null; editor.price = ''; void loadPrice(); render(); };
+  if (isElectronicOnlyPhone()) return h('div', {}, pageHeading('客户查询', '合成试点 · 客户和价格只读'),
+    h('section', { class: 'card form-card price-editor' }, h('h2', { class: 'section-label' }, '客户价'),
+      field('商品名称', select(data.products.map(item => ({ value: item.id, label: item.name })), editor.skuId, event => {
+        editor.skuId = event.target.value; editor.unit = byId(data.products, editor.skuId).units[0]; reload();
+      })),
+      field('计价单位', select((product?.units ?? []).map(value => ({ value, label: value })), editor.unit, event => { editor.unit = event.target.value; reload(); })),
+      h('p', {}, editor.loading ? '正在读取客户价…' : editor.quote?.source === 'MISSING' ? '暂无客户价' :
+        editor.quote ? electronicPriceSource(editor.quote, product) : '价格待查询')));
   const priceInput = h('input', { type: 'text', inputMode: 'decimal', value: editor.price, 'aria-label': '编辑客户单价', placeholder: '输入新单价', disabled: editor.loading || !editor.quote, on: { input: event => { editor.priceEditGeneration = (editor.priceEditGeneration ?? 0) + 1; editor.price = event.target.value; } } });
   const step = direction => { try { const value = Math.max(0, parseCents(priceInput.value || '0') + direction * 100); editor.priceEditGeneration = (editor.priceEditGeneration ?? 0) + 1; editor.price = (value / 100).toFixed(2); priceInput.value = editor.price; } catch (error) { showMessage(error.message, true); } };
   const save = async () => { try { if (!editor.quote) throw new Error('请先读取当前价格。'); const priceCents = parseCents(editor.price, '客户价'); if (!priceCents) throw new Error('常规客户价不能保存为 0。0 元商品请在开单时单独确认。'); await mutate('/api/prices/save', { operationId: operationId(), customerId: editor.customerId, skuId: editor.skuId, unit: editor.unit, priceCents, expectedVersion: editor.quote.version }, isTestWorkbench() ? '测试客户价已保存，下次测试复用；云来源价未修改。' : '客户价已保存，后续开单按新价读取。'); } catch (error) { showMessage(error.message, true); } };
@@ -944,6 +1696,7 @@ function selectPriceCustomer(customerId) {
 export const ui = Object.freeze({
   h, icon, button, link, badge, notice, money, dateText, byId, card, empty,
   navigate, openOrder, beginSale, beginCorrection, refresh, showMessage, clearMessage, retryPending, resetCheck,
+  recognitionTrialScope, isElectronicOnlyPhone, canReviewElectronic, currentElectronicCsrf, canCloudPrint, openTrialCard, trialSummary,
   request, mutate, operationId, isLegacyWorkflow, isCustomerCloud, isCustomerOnlyScope, isTestWorkbench, beginTestSale, testLabel, billFingerprint, validAppRecognition, applyAppRecognition, clearAppRecognition,
   rerender: render,
   state: () => ({ data, route, detailOrderId, bill, priceEditor, masterEditor, statsQuery, orderQuery, busy, pending }),
@@ -965,13 +1718,19 @@ const testWorkbench = createTestWorkbench(ui);
 export function startApp(options = {}) {
   if (started) return;
   started = true; presentation = options.presentation ?? null;
+  for (const event of ['input', 'change']) document.addEventListener(event, () => { queueMicrotask(saveTrialDraft); });
+  window.addEventListener('pagehide', saveTrialDraft);
+  window.addEventListener('pagehide', () => { electronicView++; });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) electronicView++; });
   document.querySelector('#date-label').textContent = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: 'long', day: 'numeric', weekday: 'short' }).format(new Date());
   document.querySelector('#refresh-button').addEventListener('click', async event => { const refreshButton = event.currentTarget; refreshButton.disabled = true; try { if (route === 'diagnostics') await loadDiagnostics(); else if (route === 'sources') await sourcePairing.load(); else if (route === 'pending') await refreshBatches(); else { await refresh(); showMessage('数据已刷新。'); } } catch (error) { showMessage(error.message, true); } finally { refreshButton.disabled = false; } });
   window.addEventListener('hashchange', () => {
+    electronicView++;
     const requested = location.hash.slice(1);
     const target = availableRoutes()[requested] ? requested : 'home';
     if (requested !== target) history.replaceState(null, '', `#${target}`);
     if (target !== route) {
+      if (target !== 'create') clearTrialDraft();
       if (route === 'diagnostics' && diagnosticQuery.result) diagnosticQuery.stale = true;
       if (route === 'pending') intakeStatus.markStale();
       detailOrderId = null;

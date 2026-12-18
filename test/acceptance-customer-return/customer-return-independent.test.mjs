@@ -9,7 +9,7 @@ import { createBusinessService } from '../../src/business/service.mjs';
 const actor = { id: 'a07-synthetic-owner', role: 'boss', active: true };
 const op = () => randomUUID();
 
-function fixture(t, { testOnlyQuantityBypass = false } = {}) {
+function fixture(t) {
   const store = createStore();
   t.after(() => store.close());
   store.transact(state => {
@@ -27,8 +27,6 @@ function fixture(t, { testOnlyQuantityBypass = false } = {}) {
       if (documentFails) throw Error('A07 injected persistence failure');
       return { id: `a07-${order.id}-${order.revision}`, mimeType: 'image/png', sha256: 'a'.repeat(64), relativePath: 'synthetic.png' };
     } },
-    // Explicit TEST ONLY bypass; no quantity policy has been approved for production.
-    ...(testOnlyQuantityBypass ? { validateCustomerReturnQuantity() {} } : {}),
   });
   const quote = (customerId = 'A', unit = '箱') => service.quote({ customerId, skuId: 'S', unit });
   const returnQuote = (customerId = 'A', unit = '瓶') => service.returnQuote({ customerId, skuId: 'S', unit });
@@ -118,17 +116,20 @@ test('A07: latest confirmed legacy transaction with multiple prices or packaging
   }
 });
 
-test('A07: unresolved quantity policy rejects new saves atomically; old original-order returns remain compatible', t => {
-  const f = fixture(t), order = f.sale(), before = f.store.read(), saves = f.documentSaves();
-  assert.throws(() => f.service.createReturn(f.returnInput(), actor), { code: 'RETURN_QUANTITY_POLICY_UNCONFIRMED' });
-  assert.deepEqual(f.store.read(), before); assert.equal(f.documentSaves(), saves);
+test('W38 adapted business case: customer and old original-order returns share the approved cumulative allowance', t => {
+  const f = fixture(t), order = f.sale(10000, { quantity: 2 });
+  f.service.createReturn(f.returnInput(), actor);
   const old = f.service.createReturn({ operationId: op(), sourceOrderId: order.id,
     expectedSourceRevision: 1, items: [{ lineId: order.items[0].lineId, quantity: 1 }] }, actor);
   assert.equal(old.sourceOrderId, order.id); assert.equal(old.items[0].priceCents, 10000);
+  const before = f.store.read(), saves = f.documentSaves();
+  assert.throws(() => f.service.createReturn({ operationId: op(), sourceOrderId: order.id,
+    expectedSourceRevision: 1, items: [{ lineId: order.items[0].lineId, quantity: 1 }] }, actor), { code: 'RETURN_OVER_LIMIT' });
+  assert.deepEqual(f.store.read(), before); assert.equal(f.documentSaves(), saves);
 });
 
-test('A07 TEST-ONLY quantity bypass: 100/24 produces 4.2 per bottle and 100.8 for 24; immutable evidence and one return event', t => {
-  const f = fixture(t, { testOnlyQuantityBypass: true }); f.sale();
+test('W38 adapted business case: 100/24 produces 4.2 per bottle and 100.8 for 24; immutable evidence and one return event', t => {
+  const f = fixture(t); f.sale();
   const ordinaryPrice = f.quote(), q = f.returnQuote();
   const input = f.returnInput(q); input.items[0].quantity = 24; input.items[0].priceSource = { sourceOrderId: 'forged' };
   const returned = f.service.createReturn(input, actor), replay = f.service.createReturn(input, actor);
@@ -141,8 +142,8 @@ test('A07 TEST-ONLY quantity bypass: 100/24 produces 4.2 per bottle and 100.8 fo
   assert.throws(() => f.service.createReturn({ ...input, note: 'different content' }, actor), { code: 'IDEMPOTENCY_CONFLICT' });
 });
 
-test('A07 TEST-ONLY quantity bypass: server rejects modified price, stale price version and unchecked packaging without side effects', t => {
-  const f = fixture(t, { testOnlyQuantityBypass: true }); const sale = f.sale(); const q = f.returnQuote();
+test('W38 adapted business case: server rejects modified price, stale price version and unchecked packaging without side effects', t => {
+  const f = fixture(t); const sale = f.sale(); const q = f.returnQuote();
   let before = f.store.read();
   const tampered = f.returnInput(q); tampered.items[0].priceCents += 10;
   assert.throws(() => f.service.createReturn(tampered, actor), { code: 'RETURN_PRICE_MISMATCH' });
@@ -156,16 +157,16 @@ test('A07 TEST-ONLY quantity bypass: server rejects modified price, stale price 
   assert.deepEqual(f.store.read(), before);
 });
 
-test('A07 TEST-ONLY quantity bypass: valid history that rounds to zero is accepted without overwriting normal future price', t => {
-  const f = fixture(t, { testOnlyQuantityBypass: true }); f.sale(1);
+test('W38 adapted business case: valid history that rounds to zero is accepted without overwriting normal future price', t => {
+  const f = fixture(t); f.sale(1);
   const q = f.returnQuote(); assert.equal(q.priceCents, 0); assert.equal(q.casePriceCents, 1);
   const current = f.quote(), returned = f.service.createReturn(f.returnInput(q), actor);
   assert.equal(returned.items[0].priceCents, 0); assert.equal(returned.totals.goodsCents, 0);
   assert.deepEqual(f.quote(), current);
 });
 
-test('A07 TEST-ONLY quantity bypass: failed document persistence rolls back the return and operation; same input can safely retry', t => {
-  const f = fixture(t, { testOnlyQuantityBypass: true }); f.sale();
+test('W38 adapted business case: failed document persistence rolls back the return and operation; same input can safely retry', t => {
+  const f = fixture(t); f.sale();
   const input = f.returnInput(), before = f.store.read(); f.failDocument(true);
   assert.throws(() => f.service.createReturn(input, actor), { code: 'DOCUMENT_FAILED' });
   assert.deepEqual(f.store.read(), before); f.failDocument(false);
@@ -179,7 +180,7 @@ function quoteHarness() {
   const start = source.indexOf('function beginRowQuoteRequest('), end = source.indexOf('function renderBillLine(', start);
   assert.ok(start > 0 && end > start, 'execute actual quote controller, not a duplicated implementation');
   const deferred = [];
-  const context = vm.createContext({ URLSearchParams, route: 'orders', bill: { type: 'RETURN', customerId: 'A', items: [] },
+  const context = vm.createContext({ URLSearchParams, canReviewElectronic: () => false, route: 'orders', bill: { type: 'RETURN', customerId: 'A', items: [] },
     request(url) { return new Promise((resolve, reject) => deferred.push({ url, resolve, reject })); } });
   vm.runInContext(source.slice(start, end), context);
   return { context, deferred };
@@ -213,11 +214,13 @@ test('A07 actual UI controller: explicit server unavailability disables and bloc
   assert.ok(start > 0 && end > start);
   const messages = [], mutations = [];
   const reason = '退货数量规则尚未确认，当前可核对预览，暂不能保存。';
-  const c = vm.createContext({ isLegacyWorkflow: () => false, isTestWorkbench: () => false, bill: { type: 'RETURN', checked: true, items: [] },
+  const c = vm.createContext({ canCloudPrint: () => false, isCustomerCloud: () => false, isLegacyWorkflow: () => false, isTestWorkbench: () => false, bill: { type: 'RETURN', checked: true, items: [] },
     data: { customerHistoryReturn: { canSave: false, unavailableReason: reason } }, busy: false, pending: null,
     h: (tag, attributes, ...children) => ({ tag, attributes, children }),
     icon: () => null, notice: text => ({ tag: 'notice', text }), summary: () => null, estimateBill: () => ({}),
     showMessage: (...args) => messages.push(args), mutate: (...args) => mutations.push(args) });
+  const paperCapabilities = source.slice(source.indexOf('function isPaperPreview('), source.indexOf('function isCustomerOnlyScope('));
+  vm.runInContext(paperCapabilities, c);
   vm.runInContext(source.slice(start, end), c);
   function submitButton(node) {
     if (node?.tag === 'button' && node.attributes.type === 'submit') return node;
@@ -233,9 +236,13 @@ test('A07 actual UI controller: explicit server unavailability disables and bloc
   c.bill.type = 'SALE';
   assert.equal(c.customerReturnUnavailableReason(), '');
   assert.equal(submitButton(c.renderSubmitCard()).attributes.disabled, false);
+  c.data.mode = 'FIRST_DEVICE_TEST';
+  assert.ok(!JSON.stringify(c.renderSubmitCard()).includes('"value":"PAPER"'));
+  c.data.appPaperPreview = true;
+  assert.ok(JSON.stringify(c.renderSubmitCard()).includes('"value":"PAPER"'));
   c.bill.type = 'RETURN'; c.data.customerHistoryReturn.canSave = true;
   assert.equal(c.customerReturnUnavailableReason(), '');
   assert.equal(submitButton(c.renderSubmitCard()).attributes.disabled, false);
   c.data.customerHistoryReturn.canSave = false; c.data.customerHistoryReturn.unavailableReason = '';
-  assert.equal(c.customerReturnUnavailableReason(), reason);
+  assert.equal(c.customerReturnUnavailableReason(), '当前入口暂未开放退货保存，可保留填写；累计可退数量由服务端核验。');
 });

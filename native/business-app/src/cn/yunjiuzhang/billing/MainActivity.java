@@ -3,6 +3,7 @@ package cn.yunjiuzhang.billing;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Bundle;
@@ -23,13 +24,30 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.view.ViewGroup;
+import android.view.View;
+import android.view.Gravity;
+import android.view.WindowInsets;
+import android.widget.ScrollView;
 import java.io.ByteArrayInputStream;
 import java.util.Collections;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Native first-device claim is feature-gated. No JS bridge or browser credential collection. */
+/** First-device claim and a scoped message port. No JavaScript object or browser password access. */
 public final class MainActivity extends Activity {
+    private static final boolean HOLD = BuildConfig.NATIVE_HOLD && BuildConfig.INTEGRATED_TRIAL
+            && BuildConfig.MICROPHONE_CAPTURE && BuildConfig.FIRST_DEVICE_ACCESS;
+    private static final int HOLD_PERMISSION_REQUEST = 0x5945;
+    private static final String HOLD_AWAITING = "w45.hold.awaitingSystem";
+    private HoldChannel hold;
+    private PhotoCapture photos;
+    private long photoDocument;
+    private ExecutorService holdWorker;
+    private boolean resumed, askingHold, deniedHold;
+    private static final int MICROPHONE_PERMISSION_REQUEST = 0x5935;
+    private static final String MICROPHONE_AWAITING = "w35.microphone.awaitingSystem";
+    private static final String MEDIA_PAGEHIDE = "window.dispatchEvent(new Event('pagehide'));";
+    private static final String MEDIA_PAGESHOW = "window.dispatchEvent(new Event('pageshow'));";
     private OriginPolicy origin;
     private WebView workbench;
     private FirstDeviceClient accessClient;
@@ -39,6 +57,10 @@ public final class MainActivity extends Activity {
     private TextView albumStatus;
     private volatile boolean albumPageReady;
     private volatile boolean albumPageFailed;
+    private MicrophonePolicy microphone;
+    private boolean microphoneForeground;
+    private volatile long microphonePageGeneration;
+    private String microphoneLastUrl;
     private String requestId;
     private String approvalUrl;
     private boolean busy;
@@ -53,6 +75,30 @@ public final class MainActivity extends Activity {
             origin = OriginPolicy.fromBuildOrigin(BuildConfig.SERVICE_ORIGIN);
         } catch (IllegalArgumentException invalid) {
             origin = OriginPolicy.fromBuildOrigin("");
+        }
+        microphone = new MicrophonePolicy(origin, this::microphoneState, new MicrophonePolicy.Platform() {
+            @Override public boolean hasAudioPermission() {
+                return checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+            }
+            @Override public void requestAudioPermission() {
+                requestPermissions(new String[] { android.Manifest.permission.RECORD_AUDIO }, MICROPHONE_PERMISSION_REQUEST);
+            }
+        });
+        microphone.restoreAwaitingSystemResult(savedState != null && savedState.getBoolean(MICROPHONE_AWAITING, false));
+        if (HOLD) {
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                getWindow().setDecorFitsSystemWindows(false);
+                if (android.os.Build.VERSION.SDK_INT < 35) {
+                    getWindow().setStatusBarColor(android.graphics.Color.TRANSPARENT);
+                    getWindow().setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+                }
+            }
+            askingHold = savedState != null && savedState.getBoolean(HOLD_AWAITING, false);
+            holdWorker = new java.util.concurrent.ThreadPoolExecutor(0, 1, 10,
+                    java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.SynchronousQueue<Runnable>());
+            if (PhotoImage.available(getAssets())) {
+                photos = new PhotoCapture(this, origin, this::photoState, message -> hold != null && hold.deliver(message));
+            }
         }
         if (BuildConfig.FIRST_DEVICE_ACCESS && origin.isConfigured()) {
             accessClient = new FirstDeviceClient(origin);
@@ -75,7 +121,7 @@ public final class MainActivity extends Activity {
                 ? "构建目标：" + origin.normalizedOrigin()
                 : "本包未预设服务器地址。", 16);
         addText(page, "当前仅显示本机准备页面，不发起业务请求，不保存订单。"
-                + "正式登录、换机恢复、录音、相册保存和锁屏提醒尚待接入与实机验证。", 16);
+                + "正式登录、换机恢复、录音和相册保存按业务版本开放。", 16);
         Button refresh = new Button(this);
         refresh.setText("重新检查本机配置");
         refresh.setOnClickListener(view -> showPreparation());
@@ -98,6 +144,28 @@ public final class MainActivity extends Activity {
 
     private boolean firstDeviceEnabled() { return BuildConfig.FIRST_DEVICE_ACCESS && origin.isConfigured(); }
 
+    private void showInsetPage(View root) {
+        if (HOLD && android.os.Build.VERSION.SDK_INT >= 30) {
+            root.setBackgroundColor(0xffffffff);
+            root.setOnApplyWindowInsetsListener((view, insets) -> {
+                android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+                return WindowInsets.CONSUMED;
+            });
+        }
+        setContentView(root);
+        // The decor view is not created until setContentView. On API 35 accessing
+        // PhoneWindow.getInsetsController() earlier can throw before the first frame.
+        if (HOLD && android.os.Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController bars = getWindow().getInsetsController();
+            int light = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            if (bars != null) bars.setSystemBarsAppearance(light, light);
+        }
+        root.requestApplyInsets();
+    }
+
     private void showAccess(String message, boolean error) {
         if (destroyed || !firstDeviceEnabled()) return;
         LinearLayout page = new LinearLayout(this);
@@ -105,14 +173,15 @@ public final class MainActivity extends Activity {
         int padding = Math.round(24 * getResources().getDisplayMetrics().density);
         page.setPadding(padding, padding, padding, padding);
         addText(page, "云酒账·店内打单", 24);
-        addText(page, "合成联调手机授权 · " + BuildConfig.VERSION_NAME, 16);
+        addText(page, (HOLD ? "试点手机授权 · " : "合成联调手机授权 · ") + BuildConfig.VERSION_NAME, 16);
         addText(page, "服务：" + origin.normalizedOrigin(), 16);
         TextView status = new TextView(this);
         status.setText(message);
         status.setTextSize(18);
         status.setTextColor(error ? 0xffa02020 : 0xff202020);
         page.addView(status);
-        addText(page, "账号和密码只在系统浏览器的原登录页面输入。此页不接收密码、验证码或浏览器登录内容。", 16);
+        addText(page, HOLD ? "仅在系统浏览器的原登录页输入账号和密码。"
+                : "账号和密码只在系统浏览器的原登录页面输入。此页不接收密码、验证码或浏览器登录内容。", 16);
         Button start = new Button(this);
         start.setText(busy ? "正在核验…" : requestId == null ? "开始申请手机授权" : "重新申请");
         start.setEnabled(!busy);
@@ -133,7 +202,15 @@ public final class MainActivity extends Activity {
             claim.setOnClickListener(view -> claimSession());
             page.addView(claim);
         }
-        addText(page, "服务器核验成功后才打开合成测试工作台。本轮支持电子单及原生相册保存；换机、手机号恢复、录音及通知仍待后续接线。", 15);
+        if (HOLD) {
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(page);
+            showInsetPage(scroll);
+            return;
+        }
+        addText(page, "服务器核验成功后才打开合成测试工作台。本轮支持电子单及原生相册保存；"
+                + (BuildConfig.MICROPHONE_CAPTURE ? "开单页可按系统授权录音，真实识别接通状态以工作台为准。" : "本包未启用麦克风。")
+                + "换机和手机号恢复仍待接线。", 15);
         setContentView(page);
     }
 
@@ -141,6 +218,7 @@ public final class MainActivity extends Activity {
 
     private void beginChallenge() {
         if (!firstDeviceEnabled() || busy || destroyed) return;
+        invalidateMicrophone();
         cancelAlbum();
         final long operation = ++generation;
         busy = true;
@@ -181,6 +259,7 @@ public final class MainActivity extends Activity {
 
     private void claimSession() {
         if (!firstDeviceEnabled() || busy || destroyed || requestId == null) return;
+        invalidateMicrophone();
         final String id = requestId;
         final long operation = ++generation;
         busy = true;
@@ -227,6 +306,7 @@ public final class MainActivity extends Activity {
             if (!current(operation)) return;
             busy = false;
             claimedSession = false;
+            invalidateMicrophone();
             cancelAlbum();
             if (failure.startNewChallenge) { requestId = null; approvalUrl = null; }
             showAccess(failure.userMessage(), true);
@@ -235,7 +315,125 @@ public final class MainActivity extends Activity {
 
     private boolean allowedRequest(String url, String method) {
         if (AlbumPolicy.isReserved(url)) return false;
-        return BusinessAccess.canRequest(BuildConfig.FIRST_DEVICE_ACCESS, claimedSession, origin, url, method);
+        return BusinessAccess.canRequest(BuildConfig.FIRST_DEVICE_ACCESS, claimedSession, BuildConfig.INTEGRATED_TRIAL, origin, url, method);
+    }
+
+    private MicrophonePolicy.State microphoneState() {
+        String top = null;
+        boolean sessionPresent = false;
+        try {
+            if (workbench != null) top = workbench.getUrl();
+            if (claimedSession && firstDeviceEnabled()) sessionPresent = AlbumPolicy.sessionCookie(
+                    CookieManager.getInstance().getCookie(origin.normalizedOrigin() + "/")) != null;
+        } catch (RuntimeException unavailable) { /* Closed view or unavailable cookie store. */ }
+        return new MicrophonePolicy.State(BuildConfig.MICROPHONE_CAPTURE && firstDeviceEnabled() && !destroyed,
+                claimedSession && sessionPresent, microphoneForeground && !destroyed, albumPageReady && !albumPageFailed,
+                top, generation, microphonePageGeneration);
+    }
+
+    private void requestMicrophone(PermissionRequest request) {
+        // In the hold build Chromium cannot acquire a parallel stream without a touch ticket.
+        if (HOLD || microphone == null) { request.deny(); return; }
+        microphone.request(new MicrophonePolicy.Request() {
+            public Object identity() { return request; }
+            public String origin() { return request.getOrigin() == null ? null : request.getOrigin().toString(); }
+            public String[] resources() { return request.getResources(); }
+            public void grantAudio() {
+                try { request.grant(new String[] { PermissionRequest.RESOURCE_AUDIO_CAPTURE }); }
+                catch (RuntimeException unavailable) { mediaPagehide(); throw unavailable; }
+            }
+            public void deny() { request.deny(); }
+        });
+    }
+
+    private void mediaPagehide() {
+        if (workbench == null) return;
+        // A constant cleanup event only: no URL/data interpolation and no JS interface.
+        try { workbench.evaluateJavascript(MEDIA_PAGEHIDE, null); } catch (RuntimeException unavailable) { /* View is leaving. */ }
+    }
+
+    private void mediaPageshow() {
+        if (workbench == null) return;
+        try { workbench.evaluateJavascript(MEDIA_PAGESHOW, null); } catch (RuntimeException unavailable) { /* Closed view. */ }
+    }
+
+    private void invalidateMicrophone() {
+        // Navigation, claim changes and failed loads invalidate both capabilities. onStop only
+        // rotates the microphone generation, since the system camera can hide this document.
+        ++photoDocument;
+        if (photos != null) photos.session.invalidate();
+        disconnectHold();
+        boolean cleanup = microphone != null && microphone.invalidate();
+        // Chromium can reuse an origin grant without another PermissionRequest.
+        // Stop that stream as well when this native-owned view loses authorization or its page.
+        if (cleanup || microphoneCleanupPage()) mediaPagehide();
+    }
+
+    private MicrophonePolicy.State holdState() {
+        if (!HOLD || !resumed || !hasWindowFocus() || workbench == null || !workbench.isShown()
+                || !workbench.hasWindowFocus() || !workbench.isAttachedToWindow()) return null;
+        MicrophonePolicy.State state = microphoneState();
+        return state.topUrl != null && state.topUrl.equals(microphoneLastUrl) ? state : null;
+    }
+
+    private MicrophonePolicy.State photoState() {
+        MicrophonePolicy.State state = holdState();
+        return state == null ? null : new MicrophonePolicy.State(state.enabled, state.authorized,
+                state.foreground, state.loaded, state.topUrl, state.authorization, photoDocument);
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent ignored) {
+        // Only our retained EXTRA_OUTPUT is a valid source. Do not follow data, extras or ClipData.
+        if (photos != null && requestCode >= 0x6000 && requestCode <= 0xfffe) {
+            photos.result(requestCode, resultCode);
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, ignored);
+    }
+
+    private HoldSession.Error askHoldPermission() {
+        if (askingHold || microphone.awaitingSystemResult()) return HoldSession.Error.BUSY;
+        if (deniedHold && !shouldShowRequestPermissionRationale(android.Manifest.permission.RECORD_AUDIO))
+            return HoldSession.Error.DENIED;
+        askingHold = true;
+        try {
+            requestPermissions(new String[] { android.Manifest.permission.RECORD_AUDIO }, HOLD_PERMISSION_REQUEST);
+            return HoldSession.Error.RETRY;
+        } catch (RuntimeException unavailable) {
+            askingHold = false;
+            return HoldSession.Error.UNAVAILABLE;
+        }
+    }
+
+    private void disconnectHold() {
+        if (hold != null) { hold.close(); hold = null; }
+    }
+
+    private void scheduleHoldRefresh() {
+        if (!HOLD || destroyed || workbench == null) return;
+        // Some WebViews report history/focus just before getUrl()/isShown() catch up.
+        // Each retry rechecks the live binding, never the earlier URL, permission or touch.
+        workbench.post(this::refreshHold);
+        workbench.postDelayed(this::refreshHold, 150);
+        workbench.postDelayed(this::refreshHold, 600);
+    }
+
+    private void refreshHold() {
+        if (!HOLD) return;
+        if (hold != null && hold.connected()) return;
+        disconnectHold();
+        MicrophonePolicy.State binding = holdState();
+        if (askingHold || !HoldSession.allowed(origin, binding)) return;
+        hold = new HoldChannel(this, workbench, origin, this::holdState, binding, this::askHoldPermission,
+                holdWorker, photos == null ? null : photos.session);
+        hold.connect();
+    }
+
+    private boolean microphoneCleanupPage() {
+        try {
+            return workbench != null && MicrophonePolicy.cleanupPage(origin,
+                    BuildConfig.MICROPHONE_CAPTURE && firstDeviceEnabled(), workbench.getUrl());
+        } catch (RuntimeException unavailable) { return false; }
     }
 
     private void cancelAlbum() {
@@ -287,6 +485,7 @@ public final class MainActivity extends Activity {
 
     private void recheckAccess(String message) {
         if (!firstDeviceEnabled() || destroyed) return;
+        invalidateMicrophone();
         cancelAlbum();
         ++generation;
         claimedSession = false;
@@ -309,7 +508,11 @@ public final class MainActivity extends Activity {
         WebView.setWebContentsDebuggingEnabled(false);
         CookieManager.getInstance().setAcceptThirdPartyCookies(workbench, false);
         WebSettings settings = workbench.getSettings();
-        settings.setUserAgentString(settings.getUserAgentString() + " " + AlbumPolicy.UA_TOKEN);
+        settings.setUserAgentString(settings.getUserAgentString() + " " + AlbumPolicy.UA_TOKEN
+                + (BuildConfig.MICROPHONE_CAPTURE ? " " + MicrophonePolicy.UA_TOKEN : "")
+                + (BuildConfig.INTEGRATED_TRIAL ? " " + BusinessAccess.INTEGRATED_UA_TOKEN : "")
+                + (HOLD ? " " + HoldSession.TOKEN : "")
+                + (photos != null ? " " + PhotoSession.TOKEN : ""));
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);
@@ -323,7 +526,18 @@ public final class MainActivity extends Activity {
         settings.setSafeBrowsingEnabled(true);
         workbench.setDownloadListener((url, agent, disposition, mime, length) -> { });
         workbench.setWebChromeClient(new WebChromeClient() {
-            @Override public void onPermissionRequest(PermissionRequest request) { request.deny(); }
+            @Override public void onPermissionRequest(PermissionRequest request) {
+                final long authorization = generation;
+                final long page = microphonePageGeneration;
+                runOnUiThread(() -> {
+                    if (authorization != generation || page != microphonePageGeneration) {
+                        try { request.deny(); } catch (RuntimeException cancelled) { /* Already released. */ }
+                    } else requestMicrophone(request);
+                });
+            }
+            @Override public void onPermissionRequestCanceled(PermissionRequest request) {
+                runOnUiThread(() -> { if (microphone != null) microphone.cancelled(request); });
+            }
             @Override public boolean onShowFileChooser(WebView view, ValueCallback<android.net.Uri[]> callback,
                     FileChooserParams parameters) {
                 callback.onReceiveValue(null);
@@ -346,6 +560,9 @@ public final class MainActivity extends Activity {
                 return !allowedRequest(url, "GET");
             }
             @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                ++microphonePageGeneration;
+                microphoneLastUrl = url;
+                invalidateMicrophone();
                 cancelAlbum();
                 albumPageFailed = false;
                 if (AlbumPolicy.isReserved(url)) view.stopLoading();
@@ -356,6 +573,16 @@ public final class MainActivity extends Activity {
                     albumPageReady = !destroyed && !albumPageFailed && claimedSession && url.equals(view.getUrl()) && origin.allowsNavigation(url)
                             && "/mobile".equals(parsed.getRawPath()) && parsed.getRawQuery() == null;
                 } catch (Exception invalid) { albumPageReady = false; }
+                scheduleHoldRefresh();
+            }
+            @Override public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {
+                // Includes same-document hash/history changes, which need not call onPageStarted.
+                if (reload || microphoneLastUrl == null || !microphoneLastUrl.equals(url)) {
+                    ++microphonePageGeneration;
+                    microphoneLastUrl = url;
+                    invalidateMicrophone();
+                    if (!reload) scheduleHoldRefresh();
+                }
             }
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 if (!allowedRequest(request.getUrl().toString(), request.getMethod())) {
@@ -370,10 +597,10 @@ public final class MainActivity extends Activity {
                 return null;
             }
             @Override public void onReceivedError(WebView view, WebResourceRequest request, android.webkit.WebResourceError error) {
-                if (request.isForMainFrame()) { albumPageFailed = true; cancelAlbum(); }
+                if (request.isForMainFrame()) { albumPageFailed = true; invalidateMicrophone(); cancelAlbum(); }
             }
             @Override public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
-                if (request.isForMainFrame()) { albumPageFailed = true; cancelAlbum(); }
+                if (request.isForMainFrame()) { albumPageFailed = true; invalidateMicrophone(); cancelAlbum(); }
                 if ((response.getStatusCode() == 401 || response.getStatusCode() == 403)
                         && origin.allowsNavigation(request.getUrl().toString())
                         && request.getUrl().getPath() != null && request.getUrl().getPath().startsWith("/api/")) {
@@ -382,6 +609,7 @@ public final class MainActivity extends Activity {
             }
             @Override public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
                 albumPageFailed = true;
+                invalidateMicrophone();
                 cancelAlbum();
                 handler.cancel();
             }
@@ -402,21 +630,43 @@ public final class MainActivity extends Activity {
         if (workbench.getParent() instanceof ViewGroup) ((ViewGroup) workbench.getParent()).removeView(workbench);
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        addText(page, "合成联调 · 仅电子开单", 15);
         Button recheck = new Button(this);
-        recheck.setText("重新核验手机授权");
         recheck.setOnClickListener(view -> recheckAccess("请重新申请，由服务器核验本机的当前权限。"));
-        page.addView(recheck);
         albumStatus = new TextView(this);
-        albumStatus.setText("图片保存结果将显示在这里。");
-        albumStatus.setTextSize(15);
-        page.addView(albumStatus);
+        if (HOLD) {
+            LinearLayout bar = new LinearLayout(this);
+            bar.setGravity(Gravity.CENTER_VERTICAL);
+            int padding = Math.round(12 * getResources().getDisplayMetrics().density);
+            bar.setPadding(padding, 0, padding / 2, 0);
+            albumStatus.setText("合成试点 · 已核验");
+            albumStatus.setTextSize(14);
+            albumStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            bar.addView(albumStatus, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            recheck.setText("重新核验");
+            recheck.setContentDescription("重新核验手机授权");
+            recheck.setTextSize(14);
+            bar.addView(recheck);
+            page.addView(bar);
+        } else {
+            addText(page, BuildConfig.INTEGRATED_TRIAL ? "整版联调 · 合成样例" : "合成联调 · 仅电子开单", 15);
+            recheck.setText("重新核验手机授权");
+            page.addView(recheck);
+            albumStatus.setText("图片保存结果将显示在这里。");
+            albumStatus.setTextSize(15);
+            page.addView(albumStatus);
+        }
         page.addView(workbench, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
-        setContentView(page);
+        showInsetPage(page);
     }
 
     @Override protected void onDestroy() {
         destroyed = true;
+        if (photos != null) photos.session.invalidate();
+        disconnectHold();
+        if (holdWorker != null) holdWorker.shutdownNow();
+        microphoneForeground = false;
+        boolean cleanup = microphone != null && microphone.close();
+        if (cleanup || microphoneCleanupPage()) mediaPagehide();
         cancelAlbum();
         ++generation;
         claimedSession = false;
@@ -428,5 +678,70 @@ public final class MainActivity extends Activity {
             workbench = null;
         }
         super.onDestroy();
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        microphoneForeground = true;
+        if (BuildConfig.MICROPHONE_CAPTURE && workbench != null) workbench.onResume();
+        if (microphone != null && microphone.started()) mediaPageshow();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        scheduleHoldRefresh();
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) scheduleHoldRefresh();
+        else disconnectHold();
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        disconnectHold();
+        super.onPause();
+    }
+
+    // Keep the legacy permission broker alive through a system dialog until onStop.
+    @Override protected void onStop() {
+        disconnectHold();
+        ++microphonePageGeneration;
+        microphoneForeground = false;
+        boolean cleanup = microphone != null && microphone.stopped();
+        if (cleanup || microphoneCleanupPage()) mediaPagehide();
+        if (BuildConfig.MICROPHONE_CAPTURE && workbench != null) workbench.onPause();
+        super.onStop();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        state.putBoolean(HOLD_AWAITING, askingHold);
+        state.putBoolean(MICROPHONE_AWAITING, microphone != null && microphone.awaitingSystemResult());
+        super.onSaveInstanceState(state);
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] grants) {
+        super.onRequestPermissionsResult(code, permissions, grants);
+        if (HOLD && code == HOLD_PERMISSION_REQUEST) {
+            if (!askingHold) return;
+            askingHold = false;
+            deniedHold = !MicrophonePolicy.audioGrantedResult(permissions, grants);
+            if (claimedSession && albumPageReady) {
+                final String tip = deniedHold ? "麦克风未获授权" : "已允许麦克风，请重新按住";
+                final TextView bar = albumStatus;
+                albumMessage(tip);
+                if (bar != null) bar.postDelayed(() -> {
+                    if (!destroyed && claimedSession && albumStatus == bar && tip.contentEquals(bar.getText()))
+                        albumMessage("合成试点 · 已核验");
+                }, 4000);
+            }
+            disconnectHold();
+            scheduleHoldRefresh(); // Only a new down and start on a new port can start capture.
+            return;
+        }
+        if (code != MICROPHONE_PERMISSION_REQUEST || microphone == null) return;
+        microphone.systemResult(MicrophonePolicy.audioGrantedResult(permissions, grants));
     }
 }

@@ -2,6 +2,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { DomainError } from '../shared/errors.mjs';
 import { queryOrdersIn, periodStatsIn } from './masters.mjs';
 import { quoteReturnPriceIn } from './return-prices.mjs';
+import { returnQuantityIn, validateReturnQuantityIn, validateCorrectionQuantityIn, frozenPackagingIn } from './return-quantity.mjs';
 import { prepareAppRecognitionReviewIn, validateAppRecognitionTargetsIn, consumeAppRecognitionReviewIn, rejectAppRecognitionField } from './app-recognition-review.mjs';
 
 const clone = value => structuredClone(value);
@@ -19,11 +20,13 @@ const integer = (value, label, min = 0) => {
 const safe = value => { if (value > BigInt(Number.MAX_SAFE_INTEGER) || value < BigInt(Number.MIN_SAFE_INTEGER)) fail('AMOUNT_OVERFLOW', '金额超出范围'); return Number(value); };
 const roundDime = cents => safe((BigInt(cents) + 5n) / 10n * 10n);
 
-export function createBusinessService({ store, documentStore, now = () => new Date().toISOString(), validateCustomerReturnQuantity = null, workspacePolicy = null }) {
+export function createBusinessService({ store, documentStore, now = () => new Date().toISOString(), validateCustomerReturnQuantity = null, workspacePolicy = null, integratedTrial }) {
   if (workspacePolicy !== null && ['freezePackaging', 'lineMetadata', 'orderMetadata'].some(key => typeof workspacePolicy?.[key] !== 'function')) fail('INVALID_WORKSPACE_POLICY', '可信工作区策略无效', 503);
   const workspaceMetadata = state => {
     if (workspacePolicy) return workspacePolicy.orderMetadata(state);
-    return state.uiScope === 'FIRST_DEVICE_TEST' ? { testOnly: true } : {};
+    if (integratedTrial && state.uiScope === 'FIRST_DEVICE_TEST') return { testOnly: true,
+      testWorkspaceId: integratedTrial.workspaceId, sourceCloudInstanceId: integratedTrial.cloudInstanceId };
+    return ['FIRST_DEVICE_TEST', 'FIRST_DEVICE_PAPER_PREVIEW'].includes(state.uiScope) ? { testOnly: true } : {};
   };
   const boss = actor => { if (actor?.role !== 'boss' || actor.active !== true) fail('FORBIDDEN', '仅当前授权老板可操作', 403); };
   function master(state, customerId, skuId, unit) {
@@ -163,9 +166,12 @@ export function createBusinessService({ store, documentStore, now = () => new Da
         bottlesPerCase: q.bottlesPerCase, productVersion: q.productVersion,
         priceSource: clone(q), packagingConfirmed: q.requiresPackagingConfirmation ? true : false };
     });
-    if (typeof validateCustomerReturnQuantity !== 'function') fail('RETURN_QUANTITY_POLICY_UNCONFIRMED', '退货数量规则尚未确认，当前可核对预览，暂不能保存。', 409);
-    const result = validateCustomerReturnQuantity(clone(state), customer.id, clone(items));
-    if (result && typeof result.then === 'function') fail('INVALID_RETURN_POLICY', '退货数量校验必须同步完成', 500);
+    validateReturnQuantityIn(state, customer.id, items);
+    if (validateCustomerReturnQuantity !== null) {
+      if (typeof validateCustomerReturnQuantity !== 'function') fail('INVALID_RETURN_POLICY', '附加退货数量校验无效', 500);
+      const result = validateCustomerReturnQuantity(clone(state), customer.id, clone(items));
+      if (result && typeof result.then === 'function') fail('INVALID_RETURN_POLICY', '退货数量校验必须同步完成', 500);
+    }
     const order = { id: randomUUID(), type: 'RETURN', returnBasis: 'CUSTOMER_HISTORY', customerId: customer.id,
       customerName: customer.name, customerAddress: customer.address ?? '', mode: 'ELECTRONIC', revision: 1,
       createdAt: now(), items, totals: totals(items), note: note(input), document: null, revisions: [], ...workspaceMetadata(state) };
@@ -175,6 +181,11 @@ export function createBusinessService({ store, documentStore, now = () => new Da
   return {
     quote(input) { return clone(quoteIn(store.read(), input)); },
     returnQuote(input) { return clone(quoteReturnPriceIn(store.read(), input)); },
+    returnPreview(input) {
+      const state = store.read();
+      return { ...quoteReturnPriceIn(state, input), returnQuantity: returnQuantityIn(state, input) };
+    },
+    returnQuantity(input) { return returnQuantityIn(store.read(), input); },
     savePrice(input, actor) { return write('SAVE_PRICE', input, actor, state => {
       integer(input.priceCents, '客户价', 1);
       const q = quoteIn(state, input);
@@ -189,7 +200,8 @@ export function createBusinessService({ store, documentStore, now = () => new Da
     }); },
     createSale(input, actor) { return write('CREATE_SALE', input, actor, state => {
       if (input.checked !== true || !['ELECTRONIC', 'PAPER'].includes(input.mode)) fail('NOT_CHECKED', '请核对并选择开单方式');
-      const appReview = prepareAppRecognitionReviewIn(state, input, actor, workspacePolicy ? workspaceMetadata(state) : null);
+      const appReview = prepareAppRecognitionReviewIn(state, input, actor,
+        workspacePolicy || integratedTrial ? workspaceMetadata(state) : null, integratedTrial);
       const job = reviewJob(state, input);
       const customer = state.customers.find(c => c.id === input.customerId);
       if (!customer) fail('INVALID_MASTER', '客户不存在');
@@ -222,6 +234,11 @@ export function createBusinessService({ store, documentStore, now = () => new Da
       const customer = state.customers.find(c => c.id === input.customerId);
       if (!customer) fail('INVALID_MASTER', '客户不存在');
       const items = lines(state, input, old.items, false);
+      for (const row of items) if (row.unit === '箱' && row.bottlesPerCase == null) {
+        const prior = old.items.find(line => line.lineId === row.lineId && line.skuId === row.skuId && line.unit === row.unit);
+        const frozen = prior && frozenPackagingIn(state, old, prior);
+        if (frozen != null) row.bottlesPerCase = frozen;
+      }
       const returns = state.orders.filter(o => o.type === 'RETURN' && o.sourceOrderId === orderId);
       if (returns.length) {
         if (old.customerId !== input.customerId || (input.creditCents ?? 0) !== old.totals.creditCents || (input.waiverCents ?? 0) !== old.totals.waiverCents) fail('RETURN_CORRECTION_UNSUPPORTED', '已退货销售暂不支持归属或抵扣更正', 409);
@@ -247,6 +264,7 @@ export function createBusinessService({ store, documentStore, now = () => new Da
         prices.set(key, row.priceCents);
       }
       const next = { ...old, customerId: customer.id, customerName: customer.name, customerAddress: customer.address ?? '', revision: old.revision + 1, items, totals: totals(items, input.creditCents, input.waiverCents), note: note(input), correctedAt: now(), document: null, revisions: clone(old.revisions), ...workspaceMetadata(state) };
+      validateCorrectionQuantityIn(state, old, next);
       if (next.mode === 'ELECTRONIC') next.document = document(snapshot(next));
       const writtenPrices = new Set();
       for (const row of priceUpdates) {
@@ -276,6 +294,9 @@ export function createBusinessService({ store, documentStore, now = () => new Da
         if (BigInt(row.quantity) + BigInt(returned(state, source.id, original.lineId)) > BigInt(original.quantity)) fail('RETURN_OVER_LIMIT', '累计退货超过原销售数量', 409);
         return { ...original, lineId: randomUUID(), sourceLineId: original.lineId, sourceRevision: source.revision, quantity: row.quantity, lineAmountCents: safe(BigInt(row.quantity) * BigInt(original.priceCents)) };
       });
+      // Zero-value legacy items already have their original line limit above.
+      const paidItems = items.filter(row => row.priceCents !== 0);
+      validateReturnQuantityIn(state, source.customerId, paidItems, { sourceOrderId: source.id, sourceRevision: source.revision });
       const order = { id: randomUUID(), type: 'RETURN', sourceOrderId: source.id, sourceRevision: source.revision, customerId: source.customerId, customerName: source.customerName, mode: 'ELECTRONIC', revision: 1, createdAt: now(), items, totals: totals(items), note: note(input), document: null, revisions: [], ...workspaceMetadata(state) };
       order.document = document(order); order.revisions.push(snapshot(order)); state.orders.push(order); event(state, 'RETURN', order); return order;
     }); },

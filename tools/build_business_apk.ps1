@@ -5,17 +5,23 @@ param(
   [string]$OutputDirectory = '',
   [switch]$UpgradeInstalledW30,
   [switch]$FirstDeviceAccess,
+  [switch]$TrialMicrophone,
+  [switch]$IntegratedTrial,
   [ValidateRange(1,2147483647)][int]$VersionCode = 1,
   [switch]$ValidateOnly
 )
 $ErrorActionPreference = 'Stop'
 $projectDirectory = Split-Path -Parent $PSScriptRoot
 $sourceDirectory = Join-Path $projectDirectory 'native\business-app'
-$outputRootName = if ($FirstDeviceAccess) { 'tmp\business-apk-w33' } elseif ($UpgradeInstalledW30) { 'tmp\business-apk-w32' } else { 'tmp\business-apk-w30' }
+$nativeHold = $IntegratedTrial -and $VersionCode -ge 8
+$nativePhoto = $IntegratedTrial -and $VersionCode -ge 9
+$photoRoot = Join-Path $projectDirectory 'tmp\w45-voice\photo-runtime'
+$photoLock = Join-Path $sourceDirectory 'ocr\dependencies.json'
+$outputRootName = if ($nativeHold) { 'tmp\w45-voice\a04' } elseif ($IntegratedTrial) { 'tmp\business-apk-w39' } elseif ($TrialMicrophone) { 'tmp\business-apk-w35' } elseif ($FirstDeviceAccess) { 'tmp\business-apk-w33' } elseif ($UpgradeInstalledW30) { 'tmp\business-apk-w32' } else { 'tmp\business-apk-w30' }
 $allowedOutputRoot = [IO.Path]::GetFullPath((Join-Path $projectDirectory $outputRootName))
 $utf8 = New-Object Text.UTF8Encoding($false)
-$versionName = if ($FirstDeviceAccess) { '0.' + $VersionCode + '-first-device-test' } elseif ($UpgradeInstalledW30) { '0.' + $VersionCode + '-business-upgrade-local' } else { '0.1-business-local' }
-$buildMode = if ($FirstDeviceAccess) { 'W33_FIRST_DEVICE_TEST' } elseif ($UpgradeInstalledW30) { 'W32_W30_SIGNED_UPGRADE' } else { 'W30_NEW_DEBUG' }
+$versionName = if ($IntegratedTrial) { '0.' + $VersionCode + '-integrated-trial' } elseif ($FirstDeviceAccess) { '0.' + $VersionCode + '-first-device-test' } elseif ($UpgradeInstalledW30) { '0.' + $VersionCode + '-business-upgrade-local' } else { '0.1-business-local' }
+$buildMode = if ($IntegratedTrial) { 'W39_INTEGRATED_TRIAL' } elseif ($TrialMicrophone) { 'W35_FIRST_DEVICE_MICROPHONE_TEST' } elseif ($FirstDeviceAccess) { 'W33_FIRST_DEVICE_TEST' } elseif ($UpgradeInstalledW30) { 'W32_W30_SIGNED_UPGRADE' } else { 'W30_NEW_DEBUG' }
 $authorizationMode = if ($FirstDeviceAccess) { 'FIRST_DEVICE_SERVER_CLAIM_REQUIRED' } else { 'NOT_IMPLEMENTED_CLOSED' }
 $originalBuildDirectory = Join-Path $projectDirectory 'tmp\business-apk-w30\build-4bd8a899d5ec4447ace54f8467d97f47'
 $originalApk = Join-Path $originalBuildDirectory 'yunjiuzhang-business-w30-internal.apk'
@@ -106,6 +112,51 @@ function Get-OriginalSigningMetadata {
   })
 }
 
+function Get-PhotoInputs {
+  Assert-NoBusinessReparsePath $photoRoot
+  $entries = ([IO.File]::ReadAllText($photoLock) | ConvertFrom-Json).inputs.PSObject.Properties
+  $expected = @($entries | ForEach-Object { $_.Name })
+  if ($expected.Count -ne 14 -or -not (Test-Path -LiteralPath $photoRoot -PathType Container)) {
+    throw 'Prepare the pinned photo inputs with tools/prepare_photo_runtime.py before building.'
+  }
+  $pending = [Collections.Generic.Queue[string]]::new()
+  $pending.Enqueue($photoRoot)
+  $found = @()
+  while ($pending.Count) {
+    foreach ($item in (Get-ChildItem -LiteralPath $pending.Dequeue() -Force)) {
+      if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected photo path.' }
+      if ($item.PSIsContainer) { $pending.Enqueue($item.FullName); continue }
+      $relative = $item.FullName.Substring($photoRoot.Length + 1).Replace('\','/')
+      if ($relative -cnotin $expected) { throw 'Extra file in the photo dependencies.' }
+      $found += $relative
+    }
+  }
+  if (Compare-Object -CaseSensitive $expected $found) { throw 'Incomplete photo dependencies.' }
+  foreach ($entry in $entries) {
+    $hash = (Get-FileHash -LiteralPath (Join-Path $photoRoot $entry.Name) -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($hash -cne $entry.Value) { throw ('Photo dependency changed: ' + $entry.Name) }
+    [pscustomobject]@{ path=$entry.Name; sha256=$hash }
+  }
+}
+
+function Assert-PhotoApk([string]$Path, [object[]]$Inputs) {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+  try {
+    $deployed = @($archive.Entries | Where-Object { $_.Name -and $_.FullName -match '^(lib/|assets/ocr/)' })
+    if ($deployed.Count -ne ($Inputs.Count - 1)) { throw 'Unrecognized photo asset list in APK.' }
+    foreach ($item in $Inputs) {
+      if ($item.path -ceq 'ort.jar') { continue }
+      $entry = $archive.GetEntry($item.path)
+      if ($null -eq $entry) { throw ('Missing APK input: ' + $item.path) }
+      $stream = $entry.Open()
+      try { $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant() }
+      finally { $stream.Dispose() }
+      if ($hash -cne $item.sha256) { throw ('Embedded photo dependency changed: ' + $item.path) }
+    }
+  } finally { $archive.Dispose() }
+}
+
 function Resolve-BusinessOrigin([string]$Value) {
   if ($Value -eq '') { return '' }
   if ($Value -match '[\s\x00-\x20\x7f\\]' -or
@@ -143,6 +194,13 @@ function Resolve-BusinessOrigin([string]$Value) {
 
 $normalizedOrigin = Resolve-BusinessOrigin $ServiceOrigin
 Assert-BusinessVersion ([bool]$UpgradeInstalledW30) $VersionCode
+if ($IntegratedTrial -and (-not $FirstDeviceAccess -or -not $TrialMicrophone -or -not $UpgradeInstalledW30 -or $VersionCode -lt 7 -or
+    $normalizedOrigin -cne 'https://w33-test.jingfeiyunjiuzhang.cn')) {
+  throw 'IntegratedTrial requires first-device access, trial microphone, original signing upgrade, versionCode 7 or greater and the exact W33 trial HTTPS origin.'
+}
+if ($TrialMicrophone -and (-not $FirstDeviceAccess -or $VersionCode -lt 6)) {
+  throw 'Trial microphone requires first-device access and versionCode 6 or greater.'
+}
 if ($FirstDeviceAccess -and (-not $UpgradeInstalledW30 -or $VersionCode -lt 3 -or -not $normalizedOrigin)) {
   throw 'First-device mode requires an explicit HTTPS origin, the original signing identity and versionCode 3 or greater.'
 }
@@ -213,7 +271,7 @@ if ($UpgradeInstalledW30) {
 if ($ValidateOnly) {
   [pscustomobject]@{ mode='VALIDATION_ONLY_NO_BUILD'; buildMode=$buildMode; versionCode=$VersionCode;
     versionName=$versionName; origin=$normalizedOrigin; authorization=$authorizationMode;
-    output=$resolvedOutput; originalW30=$originalW30 }
+    output=$resolvedOutput; nativeHoldImplemented=$nativeHold; nativePhotoImplemented=$nativePhoto; nativeMicrophoneImplemented=[bool]$TrialMicrophone; integratedTrialImplemented=[bool]$IntegratedTrial; originalW30=$originalW30 }
   return
 }
 
@@ -241,6 +299,9 @@ $logFile = Join-Path $buildDirectory 'build.log'
 foreach ($entry in $pendingToolLogs) { [IO.File]::AppendAllText($logFile, $entry, $utf8) }
 
 $deviceFlag = ([bool]$FirstDeviceAccess).ToString().ToLowerInvariant()
+$microphoneFlag = ([bool]$TrialMicrophone).ToString().ToLowerInvariant()
+$integratedFlag = ([bool]$IntegratedTrial).ToString().ToLowerInvariant()
+$holdFlag = $nativeHold.ToString().ToLowerInvariant()
 $buildConfig = @"
 package cn.yunjiuzhang.billing;
 public final class BuildConfig {
@@ -248,13 +309,29 @@ public final class BuildConfig {
     public static final String SERVICE_ORIGIN = "$normalizedOrigin";
     public static final String VERSION_NAME = "$versionName";
     public static final boolean FIRST_DEVICE_ACCESS = $deviceFlag;
+    public static final boolean MICROPHONE_CAPTURE = $microphoneFlag;
+    public static final boolean INTEGRATED_TRIAL = $integratedFlag;
+    public static final boolean NATIVE_HOLD = $holdFlag;
 }
 "@
 $buildConfigFile = Join-Path $generatedDirectory 'BuildConfig.java'
 [IO.File]::WriteAllText($buildConfigFile, $buildConfig, $utf8)
 $javaSourceDirectory = Join-Path $sourceDirectory 'src\cn\yunjiuzhang\billing'
 $javaSources = @(Get-ChildItem -LiteralPath $javaSourceDirectory -Filter '*.java' -File | ForEach-Object { $_.FullName })
-$compileArguments = @('--release','8','-encoding','UTF-8','-classpath',$androidJar,'-d',$classesDirectory) + $javaSources + @($buildConfigFile)
+$businessClasspath = $androidJar
+$photoInputs = @()
+$inferenceJars = @()
+if ($nativePhoto) {
+  $photoInputs = @(Get-PhotoInputs)
+  $inferenceJars += Join-Path $photoRoot 'ort.jar'
+  $businessClasspath += [IO.Path]::PathSeparator + $inferenceJars[0]
+  $photoSource = Join-Path $sourceDirectory 'ocr\src\cn\yunjiuzhang\billing'
+  $javaSources += @(Get-ChildItem -LiteralPath $photoSource -Filter '*.java' -File | ForEach-Object { $_.FullName })
+  if (-not (Test-Path -LiteralPath (Join-Path $photoSource 'PhotoOcr.java') -PathType Leaf)) {
+    throw 'The photo OCR entry point is missing.'
+  }
+}
+$compileArguments = @('--release','8','-encoding','UTF-8','-classpath',$businessClasspath,'-d',$classesDirectory) + $javaSources + @($buildConfigFile)
 $null = Invoke-BusinessTool 'javac-business' (Join-Path $javaBin 'javac.exe') $compileArguments
 $testArguments = @('--release','8','-encoding','UTF-8','-d',$testClassesDirectory,
   (Join-Path $javaSourceDirectory 'OriginPolicy.java'), (Join-Path $javaSourceDirectory 'BusinessAccess.java'),
@@ -274,25 +351,88 @@ if ($FirstDeviceAccess) {
   $albumTestResult = Invoke-BusinessTool 'album-save-tests' (Join-Path $javaBin 'java.exe') @('-cp',$testClassesDirectory,'cn.yunjiuzhang.billing.AlbumSaveTest')
   $testResult = ($testResult, $deviceTestResult, $albumTestResult -join [Environment]::NewLine)
 }
+if ($TrialMicrophone) {
+  $microphoneTests = @('--release','8','-encoding','UTF-8','-classpath',$testClassesDirectory,'-d',$testClassesDirectory,
+    (Join-Path $javaSourceDirectory 'MicrophonePolicy.java'),
+    (Join-Path $sourceDirectory 'test\cn\yunjiuzhang\billing\MicrophonePolicyTest.java'))
+  $null = Invoke-BusinessTool 'javac-microphone-tests' (Join-Path $javaBin 'javac.exe') $microphoneTests
+  $microphoneTestResult = Invoke-BusinessTool 'microphone-policy-tests' (Join-Path $javaBin 'java.exe') @('-cp',$testClassesDirectory,'cn.yunjiuzhang.billing.MicrophonePolicyTest')
+  $testResult = ($testResult, $microphoneTestResult -join [Environment]::NewLine)
+}
+if ($IntegratedTrial) {
+  $integratedTests = @('--release','8','-encoding','UTF-8','-classpath',$testClassesDirectory,'-d',$testClassesDirectory,
+    (Join-Path $javaSourceDirectory 'DeviceCredentialPolicy.java'),
+    (Join-Path $sourceDirectory 'test\cn\yunjiuzhang\billing\IntegratedBusinessAccessTest.java'),
+    (Join-Path $sourceDirectory 'test\cn\yunjiuzhang\billing\DeviceCredentialPolicyTest.java'))
+  $null = Invoke-BusinessTool 'javac-integrated-tests' (Join-Path $javaBin 'javac.exe') $integratedTests
+  $integratedTestResult = Invoke-BusinessTool 'integrated-access-tests' (Join-Path $javaBin 'java.exe') @('-cp',$testClassesDirectory,'cn.yunjiuzhang.billing.IntegratedBusinessAccessTest')
+  $credentialTestResult = Invoke-BusinessTool 'device-credential-tests' (Join-Path $javaBin 'java.exe') @('-cp',$testClassesDirectory,'cn.yunjiuzhang.billing.DeviceCredentialPolicyTest')
+  $testResult = ($testResult, $integratedTestResult, $credentialTestResult -join [Environment]::NewLine)
+}
+if ($nativeHold) {
+  $holdTests = @('--release','8','-encoding','UTF-8','-classpath',$testClassesDirectory,'-d',$testClassesDirectory,
+    (Join-Path $javaSourceDirectory 'HoldSession.java'), (Join-Path $javaSourceDirectory 'HoldRecorder.java'),
+    (Join-Path $sourceDirectory 'test\cn\yunjiuzhang\billing\HoldSessionTest.java'))
+  $null = Invoke-BusinessTool 'javac-hold-tests' (Join-Path $javaBin 'javac.exe') $holdTests
+  $holdTestResult = Invoke-BusinessTool 'hold-session-tests' (Join-Path $javaBin 'java.exe') @('-cp',$testClassesDirectory,'cn.yunjiuzhang.billing.HoldSessionTest')
+  $testResult = ($testResult, $holdTestResult -join [Environment]::NewLine)
+}
+if ($nativePhoto) {
+  $photoTests = @('--release','8','-encoding','UTF-8','-classpath',$testClassesDirectory,'-d',$testClassesDirectory,
+    (Join-Path $javaSourceDirectory 'PhotoSession.java'),
+    (Join-Path $sourceDirectory 'test\cn\yunjiuzhang\billing\PhotoSessionTest.java'))
+  $null = Invoke-BusinessTool 'javac-photo-tests' (Join-Path $javaBin 'javac.exe') $photoTests
+  $photoTestResult = Invoke-BusinessTool 'photo-session-tests' (Join-Path $javaBin 'java.exe') @('-cp',$testClassesDirectory,'cn.yunjiuzhang.billing.PhotoSessionTest')
+  $testResult = ($testResult, $photoTestResult -join [Environment]::NewLine)
+}
 $classJar = Join-Path $buildDirectory 'classes.jar'
 $null = Invoke-BusinessTool 'jar-classes' (Join-Path $javaBin 'jar.exe') @('cf',$classJar,'-C',$classesDirectory,'.')
-$null = Invoke-BusinessTool 'd8' (Join-Path $javaBin 'java.exe') @('-cp',(Join-Path $buildTools 'lib\d8.jar'),
-  'com.android.tools.r8.D8','--lib',$androidJar,'--min-api','29','--output',$dexDirectory,$classJar)
+$dexArguments = @('-cp',(Join-Path $buildTools 'lib\d8.jar'),
+  'com.android.tools.r8.D8','--lib',$androidJar,'--min-api','29','--output',$dexDirectory,$classJar) + $inferenceJars
+$null = Invoke-BusinessTool 'd8' (Join-Path $javaBin 'java.exe') $dexArguments
 $compiledResources = Join-Path $buildDirectory 'resources.zip'
 # The installed Windows aapt2/zipalign do not accept this workspace's Chinese
 # absolute path reliably. Keep their file arguments relative to the fixed cwd.
 $null = Invoke-BusinessTool 'aapt2-compile' (Join-Path $buildTools 'aapt2.exe') @('compile','--dir',
   'native\business-app\res','-o',(Join-Path $buildRelativePath 'resources.zip'))
+$manifestPath = 'native\business-app\AndroidManifest.xml'
+if ($TrialMicrophone) {
+  [xml]$microphoneManifest = [IO.File]::ReadAllText((Join-Path $projectDirectory $manifestPath))
+  $microphonePermission = $microphoneManifest.CreateElement('uses-permission')
+  $null = $microphonePermission.SetAttribute('name', 'http://schemas.android.com/apk/res/android', 'android.permission.RECORD_AUDIO')
+  $null = $microphoneManifest.DocumentElement.PrependChild($microphonePermission)
+  if ($nativePhoto) {
+    # The system camera only receives a grant for the one new JPEG. No CAMERA or gallery permission.
+    $provider = $microphoneManifest.CreateElement('provider')
+    $ns = 'http://schemas.android.com/apk/res/android'
+    $null = $provider.SetAttribute('name',$ns,'.PhotoProvider')
+    $null = $provider.SetAttribute('authorities',$ns,'cn.yunjiuzhang.billing.photo')
+    $null = $provider.SetAttribute('exported',$ns,'false')
+    $null = $provider.SetAttribute('grantUriPermissions',$ns,'true')
+    $application = $microphoneManifest.SelectSingleNode('/manifest/application')
+    $null = $application.SetAttribute('extractNativeLibs',$ns,'true')
+    $null = $application.AppendChild($provider)
+  }
+  $manifestPath = Join-Path $buildRelativePath 'AndroidManifest.xml'
+  $microphoneManifest.Save((Join-Path $projectDirectory $manifestPath))
+}
 $unsigned = Join-Path $buildDirectory 'unsigned.apk'
 $null = Invoke-BusinessTool 'aapt2-link' (Join-Path $buildTools 'aapt2.exe') @('link','-o',
-  (Join-Path $buildRelativePath 'unsigned.apk'),'--manifest','native\business-app\AndroidManifest.xml',
+  (Join-Path $buildRelativePath 'unsigned.apk'),'--manifest',$manifestPath,
   '-I',$androidJar,'--min-sdk-version','29','--target-sdk-version','35','--version-code',([string]$VersionCode),
   '--version-name',$versionName,'-R',(Join-Path $buildRelativePath 'resources.zip'))
 $null = Invoke-BusinessTool 'add-dex' (Join-Path $javaBin 'jar.exe') @('uf',$unsigned,'-C',$dexDirectory,'classes.dex')
+if ($nativePhoto) {
+  $null = Invoke-BusinessTool 'add-photo-runtime' (Join-Path $javaBin 'jar.exe') @('uf',$unsigned,
+    '-C',$photoRoot,'assets','-C',$photoRoot,'lib')
+  Assert-PhotoApk $unsigned $photoInputs
+}
 $aligned = Join-Path $buildDirectory 'aligned.apk'
 $null = Invoke-BusinessTool 'zipalign-build' (Join-Path $buildTools 'zipalign.exe') @('-f','4',
   (Join-Path $buildRelativePath 'unsigned.apk'),(Join-Path $buildRelativePath 'aligned.apk'))
-$apkFileName = if ($FirstDeviceAccess) { 'yunjiuzhang-business-w33-first-device-v' + $VersionCode + '-test.apk' } elseif ($UpgradeInstalledW30) { 'yunjiuzhang-business-w32-upgrade-v' + $VersionCode + '-internal.apk' } else { 'yunjiuzhang-business-w30-internal.apk' }
+$apkFileName = if ($IntegratedTrial) { 'yunjiuzhang-business-w39-integrated-v' + $VersionCode + '-test.apk' } elseif ($TrialMicrophone) { 'yunjiuzhang-business-w35-microphone-v' + $VersionCode + '-test.apk' } elseif ($FirstDeviceAccess) { 'yunjiuzhang-business-w33-first-device-v' + $VersionCode + '-test.apk' } elseif ($UpgradeInstalledW30) { 'yunjiuzhang-business-w32-upgrade-v' + $VersionCode + '-internal.apk' } else { 'yunjiuzhang-business-w30-internal.apk' }
+if ($nativeHold) { $apkFileName = 'yunjiuzhang-business-w45-hold-v' + $VersionCode + '-test.apk' }
+if ($nativePhoto) { $apkFileName = 'yunjiuzhang-business-w45-photo-voice-v' + $VersionCode + '-test.apk' }
 $apk = Join-Path $buildDirectory $apkFileName
 if ($UpgradeInstalledW30) {
   # No Get-Content, password environment variable, key copy or ACL change in this path.
@@ -334,6 +474,7 @@ $badging = Invoke-BusinessTool 'new-business-badging' (Join-Path $buildTools 'aa
 $permissions = Invoke-BusinessTool 'new-business-permissions' (Join-Path $buildTools 'aapt2.exe') @('dump','permissions',$apkRelativePath)
 Assert-BusinessPackage $badging $VersionCode $versionName
 $candidateCertificate = Get-SingleSignerCertificate $signatureResult
+if ($nativePhoto) { Assert-PhotoApk $apk $photoInputs }
 $upgradeEligibility = $null
 if ($UpgradeInstalledW30) {
   Assert-W30UpgradeCandidate $signatureResult $badging $VersionCode $versionName
@@ -350,7 +491,9 @@ if ($UpgradeInstalledW30) {
   }
 }
 $permissionLines = @($permissions -split '\r?\n' | Where-Object { $_ -match '^uses-permission:' })
-if ($permissionLines.Count -ne 1 -or $permissionLines[0] -notmatch "name='android.permission.INTERNET'") {
+$expectedPermissions = @("uses-permission: name='android.permission.INTERNET'")
+if ($TrialMicrophone) { $expectedPermissions += "uses-permission: name='android.permission.RECORD_AUDIO'" }
+if ($permissionLines.Count -ne $expectedPermissions.Count -or (Compare-Object $expectedPermissions $permissionLines)) {
   throw 'The new business APK declared unexpected permissions.'
 }
 $sourceInputs = @((Get-ChildItem -LiteralPath $sourceDirectory -File -Recurse | Sort-Object FullName | ForEach-Object {
@@ -358,12 +501,15 @@ $sourceInputs = @((Get-ChildItem -LiteralPath $sourceDirectory -File -Recurse | 
 }))
 $sourceInputs += [pscustomobject]@{path='tools/build_business_apk.ps1'; sha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()}
 $report = [pscustomobject]@{
-  batch=if ($FirstDeviceAccess) { 'W33' } elseif ($UpgradeInstalledW30) { 'W32' } else { 'W30' };
+  batch=if ($nativeHold) { 'W45' } elseif ($IntegratedTrial) { 'W39' } elseif ($TrialMicrophone) { 'W35' } elseif ($FirstDeviceAccess) { 'W33' } elseif ($UpgradeInstalledW30) { 'W32' } else { 'W30' };
   status=if ($FirstDeviceAccess) { 'INTERNAL_FIRST_DEVICE_BUILD_VERIFIED' } elseif ($UpgradeInstalledW30) { 'INTERNAL_UPGRADE_CANDIDATE_VERIFIED' } else { 'INTERNAL_PREPARATION_ONLY' };
   buildMode=$buildMode; package='cn.yunjiuzhang.billing'; versionCode=$VersionCode;
   versionName=$versionName; minSdk=29; targetSdk=35; configuredOrigin=$normalizedOrigin;
   authorization=$authorizationMode; networkRequestsExecuted=$false; phoneInstalled=$false;
-  nativeBridgeImplemented=$false; nativeAlbumImplemented=[bool]$FirstDeviceAccess;
+  nativeBridgeImplemented=$nativeHold; nativeHoldImplemented=$nativeHold; javascriptInterfaceEnabled=$false; nativeAlbumImplemented=[bool]$FirstDeviceAccess;
+  nativeMicrophoneImplemented=[bool]$TrialMicrophone;
+  nativePhotoImplemented=$nativePhoto; photoInputs=$photoInputs;
+  integratedTrialImplemented=[bool]$IntegratedTrial;
   businessWritesPossible=[bool]$FirstDeviceAccess; builtAt=(Get-Date).ToString('o');
   apk=$apk; apkSha256=(Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant();
   tests=$testResult; signatureVerification=$signatureResult; badging=$badging; permissions=$permissions;
